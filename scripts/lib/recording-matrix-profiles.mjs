@@ -45,8 +45,11 @@ export const RECORDING_MATRIX_PROFILES = [
   { label: 'vertical-540p30', width: 540, height: 960, fps: 30, bitrateKbps: 2500 }
 ]
 
-export function selectRecordingMatrixProfiles(matrixOnly) {
+/** Windows refuses 4K60 (`windows_envelope_refusal`), so it doesn't ship there. */
+export function selectRecordingMatrixProfiles(matrixOnly, platform = process.platform) {
   return RECORDING_MATRIX_PROFILES.filter(
-    (combo) => !matrixOnly || matrixOnly.split(',').includes(combo.label)
+    (combo) =>
+      !(platform === 'win32' && combo.label === '4K60') &&
+      (!matrixOnly || matrixOnly.split(',').includes(combo.label))
   )
 }

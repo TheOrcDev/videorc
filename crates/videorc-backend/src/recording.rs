@@ -2520,14 +2520,16 @@ impl WindowsD3d11RecoveryPhase {
     fn complete(
         &mut self,
         failed_generation: u64,
+        first_try_generation: u64,
         recovered_generation: u64,
     ) -> Result<(), String> {
-        if recovered_generation != failed_generation.saturating_add(1) {
+        if let Err(error) = crate::windows_d3d11_session::recovered_generation_follows(
+            failed_generation,
+            first_try_generation,
+            recovered_generation,
+        ) {
             *self = Self::Terminal;
-            return Err(format!(
-                "D3D11 recovery expected generation {}, received {recovered_generation}",
-                failed_generation.saturating_add(1)
-            ));
+            return Err(error);
         }
         match *self {
             Self::Recovering {
@@ -7765,6 +7767,7 @@ async fn start_session_with_timeline(
                 stream_fifo_path,
                 encoder_bridge_video_output,
                 stream_output,
+                use_windows_d3d11_media,
                 replay_output.as_ref(),
             )?
         } else {
@@ -18211,7 +18214,7 @@ fn windows_legacy_screen_output(screen: WindowsScreenId) -> Result<u32> {
                 ?error,
                 "Refusing Windows legacy ddagrab start because the chosen monitor is missing or on a non-default adapter"
             );
-            anyhow!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+            anyhow!(error.message())
         })
 }
 
@@ -24802,14 +24805,18 @@ async fn recover_windows_d3d11_session(
             ));
         }
     };
-    let recovered_generation = pump.snapshot().generation;
-    if recovered_generation != failed_generation.saturating_add(1) {
+    let (first_try_generation, recovered_generation) = {
+        let snapshot = pump.snapshot();
+        (snapshot.first_try_generation, snapshot.generation)
+    };
+    if let Err(error) = crate::windows_d3d11_session::recovered_generation_follows(
+        failed_generation,
+        first_try_generation,
+        recovered_generation,
+    ) {
         drop(pump);
         fail_windows_d3d11_recovery(state, session_id).await;
-        return Err(format!(
-            "D3D11 recovery expected generation {}, received {recovered_generation}",
-            failed_generation.saturating_add(1)
-        ));
+        return Err(error);
     }
     let startup_fallback = match validate_windows_d3d11_startup_evidence(
         recovery.mode,
@@ -24917,7 +24924,11 @@ async fn recover_windows_d3d11_session(
                 .as_mut()
                 .expect("recovery context was validated before restart")
                 .phase
-                .complete(failed_generation, recovered_generation)?;
+                .complete(
+                    failed_generation,
+                    first_try_generation,
+                    recovered_generation,
+                )?;
             active.windows_d3d11_media = pump.take();
             Ok(std::mem::replace(
                 &mut active.windows_d3d11_preview_compositor_suspension,
@@ -26402,6 +26413,7 @@ fn bridge_compositor_split_output_ffmpeg_args(
         stream_fifo_path,
         recording_video_output,
         stream_output,
+        false,
         None,
     )
 }
@@ -26416,6 +26428,9 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
     stream_fifo_path: &Path,
     recording_video_output: EncoderBridgeVideoOutput,
     stream_output: CompositorAuxiliaryOutput,
+    // Both D3D11 writers count from audio sample zero; every other bridge
+    // writer counts from its own start.
+    legs_share_a_clock: bool,
     replay: Option<&ReplayOutput>,
 ) -> Result<Vec<String>> {
     validate_stream_targets_for_ffmpeg(stream_targets)?;
@@ -26464,6 +26479,17 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
         params.output.video.fps,
         ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS,
     )?;
+    if legs_share_a_clock {
+        // #3322: FFmpeg moves every input's first picture to zero. A Windows
+        // stream leg starts after the recording leg (its pipe opens only once
+        // FFmpeg probed the recording's), and both share one audio track:
+        // keep the distance their timestamps carry, or the stream's sound is
+        // late by it.
+        args.extend([
+            "-isync".to_string(),
+            recording_video_input_index.to_string(),
+        ]);
+    }
     let stream_video_input_index = append_bridge_encoded_video_input_args(
         &mut args,
         &mut next_input_index,
@@ -26536,6 +26562,9 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
         microphone_graph_gain: input_layout.microphone_graph_gain,
         microphone_is_linux_pulse: input_layout.microphone_is_linux_pulse,
     };
+    // The advance makes up for a stream leg's late first picture. Legs on one
+    // clock have no such lateness, so there it would put the sound early.
+    let advance_stream_audio = !legs_share_a_clock;
     let mut stream_routes = Vec::new();
     let mut uses_recording_stream_input = false;
     let mut uses_companion_stream_input = false;
@@ -26596,7 +26625,7 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
                 &stream_input_layout,
                 &params.audio,
                 target,
-                true,
+                advance_stream_audio,
                 recording_video_output,
                 video_fps,
             );
@@ -26614,7 +26643,7 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
             &stream_input_layout,
             &params.audio,
             target,
-            true,
+            advance_stream_audio,
             recording_video_output,
             stream_video.fps,
         );
@@ -33060,14 +33089,13 @@ mod cloud_seam_tests {
 }
 
 fn redact_stream_url(url: &str) -> String {
-    let without_fragment = url.split_once('#').map_or(url, |(prefix, _)| prefix);
-    let without_query = without_fragment
-        .split_once('?')
-        .map_or(without_fragment, |(prefix, _)| prefix);
-    match without_query.rsplit_once('/') {
-        Some((prefix, _)) => format!("{prefix}/••••"),
-        None => "••••".to_string(),
-    }
+    let address = url.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return "••••".to_string();
+    };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    format!("{scheme}://{host}{}", crate::state::short_stream_path(path))
 }
 
 /// Backslash-escapes `special`, the backslash and the quote for one
@@ -39531,6 +39559,12 @@ mod tests {
     #[ignore = "spawns ffmpeg; run on recording-studio hosts"]
     async fn quick_sync_probe_shape_opens_its_tee_output_on_a_real_ffmpeg() {
         let ffmpeg = crate::ffmpeg::default_ffmpeg_path();
+        let Some(encoder) = crate::repair::probe_repair_encoder(&ffmpeg) else {
+            crate::ffmpeg::for_tests::skip(
+                "quick_sync_probe_shape_opens_its_tee_output_on_a_real_ffmpeg: FFmpeg has no H.264 encoder",
+            );
+            return;
+        };
         let video = VideoSettings {
             width: 320,
             height: 180,
@@ -39542,7 +39576,24 @@ mod tests {
             .position(|arg| arg == "-c:v")
             .expect("probe names its encoder")
             + 1;
-        args[codec] = "libopenh264".to_string();
+        args[codec] = encoder.ffmpeg_name().to_string();
+        if encoder == crate::repair::RepairVideoEncoder::H264VideoToolbox {
+            // Strip QSV-only options and allow software VideoToolbox on headless VMs.
+            for flag in ["-preset", "-async_depth"] {
+                if let Some(pos) = args.iter().position(|arg| arg == flag) {
+                    args.drain(pos..pos + 2);
+                }
+            }
+            let after_codec = args
+                .iter()
+                .position(|arg| arg == "-c:v")
+                .expect("probe names its encoder")
+                + 2;
+            args.splice(
+                after_codec..after_codec,
+                ["-allow_sw".to_string(), "1".to_string()],
+            );
+        }
         if let Some(pix_fmt) = args.iter().position(|arg| arg == "-pix_fmt") {
             args[pix_fmt + 1] = "yuv420p".to_string();
         }
@@ -49079,15 +49130,27 @@ mod tests {
     /// without them, which is the proof the device listing did not run.
     #[tokio::test]
     async fn a_bridge_session_start_skips_the_ffmpeg_device_lookup() {
+        let probe = crate::devices::register_test_avfoundation_probe(
+            "bridge-skip-lookup",
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [3] Capture screen 0\n",
+        );
         let params = base_params(true, false);
         assert!(!compositor_encoder_bridge_ruled_out(&params));
 
         let (capture, _binding, ffmpeg_devices_resolved) =
-            session_start_capture_inputs("ffmpeg", &params)
+            session_start_capture_inputs(probe.path(), &params)
                 .await
                 .unwrap();
 
         assert!(!ffmpeg_devices_resolved);
+        assert_eq!(
+            probe.invocations(),
+            0,
+            "bridge session start must skip the FFmpeg device probe ({})",
+            probe.diagnostics()
+        );
         assert_eq!(capture.video, VideoInput::TestPattern);
         assert!(capture.camera_device_name.is_none());
         assert_eq!(
@@ -49097,44 +49160,6 @@ mod tests {
         );
     }
 
-    fn write_cross_platform_fake_avfoundation_ffmpeg(
-        directory: &Path,
-        devices_listing: &str,
-    ) -> String {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let devices_file = directory.join("avf-devices.txt");
-            let script = directory.join("fake-avf-ffmpeg.sh");
-            std::fs::write(&devices_file, devices_listing).unwrap();
-            std::fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\ncat \"{}\" >&2\nexit 1\n",
-                    devices_file.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            script.to_string_lossy().into_owned()
-        }
-        #[cfg(windows)]
-        {
-            let devices_file = directory.join("avf-devices.txt");
-            let script = directory.join("fake-avf-ffmpeg.cmd");
-            std::fs::write(&devices_file, devices_listing).unwrap();
-            std::fs::write(
-                &script,
-                format!(
-                    "@echo off\r\ntype \"{}\" 1>&2\r\nexit /b 1\r\n",
-                    devices_file.display()
-                ),
-            )
-            .unwrap();
-            script.to_string_lossy().into_owned()
-        }
-    }
-
     /// A 4K60 recording is the shipping profile outside the bridge envelope on
     /// macOS and Windows (on Linux, record-only 4K60 rides the compositor
     /// bridge while streaming 4K60 stays outside the 60fps bridge envelope):
@@ -49142,13 +49167,8 @@ mod tests {
     /// up at the start as before.
     #[tokio::test]
     async fn a_legacy_session_start_still_looks_up_its_ffmpeg_devices() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "videorc-legacy-start-lookup-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let fake_ffmpeg = write_cross_platform_fake_avfoundation_ffmpeg(
-            &temp_dir,
+        let probe = crate::devices::register_test_avfoundation_probe(
+            "legacy-start-lookup",
             "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
              [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
              [AVFoundation indev @ 0x1] [3] Capture screen 0\n",
@@ -49168,10 +49188,16 @@ mod tests {
                 "Linux record-only 4K60 rides the compositor bridge"
             );
             let (bridge_capture, _binding, bridge_devices_resolved) =
-                session_start_capture_inputs(&fake_ffmpeg, &legacy_params)
+                session_start_capture_inputs(probe.path(), &legacy_params)
                     .await
                     .unwrap();
             assert!(!bridge_devices_resolved);
+            assert_eq!(
+                probe.invocations(),
+                0,
+                "Linux record-only 4K60 bridge start must not probe FFmpeg ({})",
+                probe.diagnostics()
+            );
             assert_eq!(bridge_capture.video, VideoInput::TestPattern);
             assert!(bridge_capture.camera_device_name.is_none());
             legacy_params.output.stream_enabled = true;
@@ -49179,24 +49205,31 @@ mod tests {
         assert!(compositor_encoder_bridge_ruled_out(&legacy_params));
 
         let (capture, _binding, ffmpeg_devices_resolved) =
-            session_start_capture_inputs(&fake_ffmpeg, &legacy_params)
+            session_start_capture_inputs(probe.path(), &legacy_params)
                 .await
                 .unwrap();
 
         assert!(ffmpeg_devices_resolved);
+        assert_eq!(
+            probe.invocations(),
+            1,
+            "legacy session start must look up FFmpeg devices once ({})",
+            probe.diagnostics()
+        );
         assert_eq!(capture.video, VideoInput::MacScreen { index: 3 });
         assert_eq!(
             capture
                 .camera_device_name
                 .as_ref()
                 .map(SafeAvFoundationCameraName::as_str),
-            Some("FaceTime HD Camera")
+            Some("FaceTime HD Camera"),
+            "legacy session start must resolve camera from FFmpeg lookup ({})",
+            probe.diagnostics()
         );
         assert_eq!(
             capture.microphone,
             Some(MicrophoneInput::AvFoundation { index: 1 })
         );
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     /// The safety net behind the skip: a legacy graph chosen for a start that
@@ -49209,13 +49242,8 @@ mod tests {
         assert!(!legacy_graph_lacks_ffmpeg_devices(true, false));
         assert!(!legacy_graph_lacks_ffmpeg_devices(true, true));
 
-        let temp_dir = std::env::temp_dir().join(format!(
-            "videorc-legacy-placeholder-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let fake_ffmpeg = write_cross_platform_fake_avfoundation_ffmpeg(
-            &temp_dir,
+        let probe = crate::devices::register_test_avfoundation_probe(
+            "legacy-placeholder",
             "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
              [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
              [AVFoundation indev @ 0x1] [3] Capture screen 0\n",
@@ -49228,31 +49256,33 @@ mod tests {
         };
         capture.microphone = Some(session_bus.clone());
 
-        resolve_ffmpeg_devices(&mut capture, &fake_ffmpeg, &params)
+        resolve_ffmpeg_devices(&mut capture, probe.path(), &params)
             .await
             .unwrap();
 
+        assert_eq!(
+            probe.invocations(),
+            1,
+            "legacy fallback must look up FFmpeg devices once ({})",
+            probe.diagnostics()
+        );
         assert_eq!(capture.video, VideoInput::MacScreen { index: 3 });
         assert_eq!(
             capture
                 .camera_device_name
                 .as_ref()
                 .map(SafeAvFoundationCameraName::as_str),
-            Some("FaceTime HD Camera")
+            Some("FaceTime HD Camera"),
+            "legacy fallback must resolve camera from FFmpeg lookup ({})",
+            probe.diagnostics()
         );
         assert_eq!(capture.microphone, Some(session_bus));
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]
     async fn camera_only_resolves_camera_as_video_input() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "videorc-camera-only-resolve-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let fake_ffmpeg = write_cross_platform_fake_avfoundation_ffmpeg(
-            &temp_dir,
+        let probe = crate::devices::register_test_avfoundation_probe(
+            "camera-only-resolve",
             "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
              [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
              [AVFoundation indev @ 0x1] [1] Capture screen 0\n",
@@ -49261,19 +49291,31 @@ mod tests {
         let mut params = base_params(true, false);
         params.layout.layout_preset = LayoutPreset::CameraOnly;
 
-        let capture = resolve_capture_inputs(&fake_ffmpeg, &params)
+        let capture = resolve_capture_inputs(probe.path(), &params)
             .await
-            .unwrap()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "camera-only resolve failed: {error:#} ({})",
+                    probe.diagnostics()
+                )
+            })
             .capture;
 
+        assert_eq!(
+            probe.invocations(),
+            1,
+            "camera-only resolve must look up FFmpeg devices once ({})",
+            probe.diagnostics()
+        );
         assert_eq!(
             capture.video,
             VideoInput::MacCamera {
                 device_name: SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
-            }
+            },
+            "camera-only resolve must bind validated camera name ({})",
+            probe.diagnostics()
         );
         assert!(capture.camera_device_name.is_none());
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]
@@ -49363,28 +49405,12 @@ mod tests {
     /// to `testsrc2` on other platforms).
     #[tokio::test]
     async fn no_chosen_screen_keeps_honest_default_and_explicit_test_pattern() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("videorc-w98-no-screen-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let marker = temp_dir.join("ffmpeg-probe-called");
-
-        #[cfg(unix)]
-        let fake_ffmpeg = {
-            use std::os::unix::fs::PermissionsExt;
-            let script = temp_dir.join("fake-ffmpeg.sh");
-            std::fs::write(
-                &script,
-                format!(
-                    "#!/bin/sh\ntouch \"{}\"\necho '[AVFoundation indev @ 0x1] AVFoundation video devices:' >&2\necho '[AVFoundation indev @ 0x1] [0] FaceTime HD Camera' >&2\necho '[AVFoundation indev @ 0x1] [1] Capture screen 0' >&2\nexit 1\n",
-                    marker.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            script.to_string_lossy().into_owned()
-        };
-        #[cfg(not(unix))]
-        let fake_ffmpeg = "nonexistent-ffmpeg-binary-w98".to_string();
+        let probe = crate::devices::register_test_avfoundation_probe(
+            "w98-no-screen",
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n",
+        );
 
         for layout in [
             LayoutPreset::ScreenOnly,
@@ -49405,13 +49431,15 @@ mod tests {
                 bitrate_kbps: 50_000,
             };
 
-            let resolved = resolve_capture_inputs(&fake_ffmpeg, &params).await.unwrap();
+            let resolved = resolve_capture_inputs(probe.path(), &params).await.unwrap();
             assert_eq!(resolved.capture.video, VideoInput::BlankCanvas);
             assert_eq!(resolved.capture.camera_device_name, None);
             assert_eq!(resolved.macos_video_binding, None);
-            assert!(
-                !marker.exists(),
-                "Screen Off + Camera Off must not probe or open any display"
+            assert_eq!(
+                probe.invocations(),
+                0,
+                "Screen Off + Camera Off must not probe or open any display ({})",
+                probe.diagnostics()
             );
 
             // Verify the generated FFmpeg command renders plain solid black
@@ -49451,7 +49479,7 @@ mod tests {
             );
 
             let (session_capture, session_binding, _) =
-                session_start_capture_inputs(&fake_ffmpeg, &params)
+                session_start_capture_inputs(probe.path(), &params)
                     .await
                     .unwrap();
             if compositor_encoder_bridge_ruled_out(&params) {
@@ -49459,15 +49487,22 @@ mod tests {
             }
             assert_eq!(session_capture.camera_device_name, None);
             assert_eq!(session_binding, None);
-            assert!(
-                !marker.exists(),
-                "4K60 start with Screen Off + Camera Off must not probe or open any display"
+            assert_eq!(
+                probe.invocations(),
+                0,
+                "4K60 start with Screen Off + Camera Off must not probe or open any display ({})",
+                probe.diagnostics()
             );
 
             params.sources.test_pattern = true;
-            let resolved_tp = resolve_capture_inputs(&fake_ffmpeg, &params).await.unwrap();
+            let resolved_tp = resolve_capture_inputs(probe.path(), &params).await.unwrap();
             assert_eq!(resolved_tp.capture.video, VideoInput::TestPattern);
-            assert!(!marker.exists());
+            assert_eq!(
+                probe.invocations(),
+                0,
+                "explicit test_pattern must not probe FFmpeg devices ({})",
+                probe.diagnostics()
+            );
             let tp_args = ffmpeg_args(
                 &resolved_tp.capture,
                 &params,
@@ -49483,8 +49518,6 @@ mod tests {
                 "explicit test_pattern must still emit testsrc2: {tp_args:?}"
             );
         }
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     /// W98: `session_start_capture_inputs` refuses immediately on a legacy
@@ -50005,34 +50038,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn refresh_and_pre_spawn_start_hooks_refuse_and_clear_changed_devices() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp_dir =
-            std::env::temp_dir().join(format!("videorc-w98-start-hooks-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let devices_file = temp_dir.join("ffmpeg-devices.txt");
-        let script = temp_dir.join("fake-ffmpeg.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\ncat \"{}\" >&2\nexit 1\n",
-                devices_file.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let fake_ffmpeg = script.to_string_lossy().into_owned();
-
         // Initial device list: cameras 0 (Cam A) and 1 (Cam B), screens 2 and 3.
-        std::fs::write(
-            &devices_file,
+        let probe = crate::devices::register_test_avfoundation_probe(
+            "w98-start-hooks",
             "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
              [AVFoundation indev @ 0x1] [0] Cam A\n\
              [AVFoundation indev @ 0x1] [1] Cam B\n\
              [AVFoundation indev @ 0x1] [2] Capture screen 0\n\
              [AVFoundation indev @ 0x1] [3] Capture screen 1\n",
-        )
-        .unwrap();
+        );
 
         let _topology_guard =
             crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
@@ -50049,7 +50063,7 @@ mod tests {
         params.sources.camera_id = Some("camera:avfoundation:1".to_string());
         params.sources.test_pattern = false;
 
-        let resolved = resolve_capture_inputs(&fake_ffmpeg, &params).await.unwrap();
+        let resolved = resolve_capture_inputs(probe.path(), &params).await.unwrap();
         assert_eq!(resolved.capture.video, VideoInput::MacScreen { index: 3 });
         assert_eq!(
             resolved
@@ -50057,7 +50071,9 @@ mod tests {
                 .camera_device_name
                 .as_ref()
                 .map(SafeAvFoundationCameraName::as_str),
-            Some("Cam B")
+            Some("Cam B"),
+            "{}",
+            probe.diagnostics()
         );
         assert!(resolved.macos_video_binding.is_some());
 
@@ -50067,14 +50083,12 @@ mod tests {
 
         // Unplug Cam B after lookup: index 1 is now `Capture screen 0` and
         // display 222 moved from index 3 to index 2.
-        std::fs::write(
-            &devices_file,
+        probe.set_listing(
             "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
              [AVFoundation indev @ 0x1] [0] Cam A\n\
              [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
              [AVFoundation indev @ 0x1] [2] Capture screen 1\n",
-        )
-        .unwrap();
+        );
         let _topology_guard =
             crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
                 active_display_ids: Some(vec![111, 222]),
@@ -50091,7 +50105,7 @@ mod tests {
         // Real startup refresh must re-probe both sources together: screen
         // moves 3 -> 2, and camera_device_name is cleared to None.
         refresh_macos_legacy_video_binding_before_args(
-            &fake_ffmpeg,
+            probe.path(),
             &params,
             &mut capture,
             &mut binding,
@@ -50116,14 +50130,12 @@ mod tests {
         assert_eq!(post_refresh_err, CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE);
 
         // Part B: Camera-only through the real refresh and pre-spawn hooks.
-        std::fs::write(
-            &devices_file,
+        probe.set_listing(
             "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
              [AVFoundation indev @ 0x1] [0] Cam A\n\
              [AVFoundation indev @ 0x1] [1] Cam B\n\
              [AVFoundation indev @ 0x1] [2] Capture screen 0\n",
-        )
-        .unwrap();
+        );
         let _topology_guard =
             crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
                 active_display_ids: Some(vec![111]),
@@ -50131,7 +50143,7 @@ mod tests {
                 topology_generation: 50,
             });
         let cam_binding = resolve_avfoundation_video_binding(
-            &fake_ffmpeg,
+            probe.path(),
             None,
             Some(AvFoundationCameraTarget::ExplicitIndex(1)),
         )
@@ -50141,7 +50153,9 @@ mod tests {
             cam_binding
                 .safe_camera_name()
                 .map(SafeAvFoundationCameraName::as_str),
-            Some("Cam B")
+            Some("Cam B"),
+            "{}",
+            probe.diagnostics()
         );
         verify_macos_legacy_video_binding_before_spawn(Some(&cam_binding)).unwrap();
 
@@ -50162,13 +50176,11 @@ mod tests {
         let mut cam_binding_opt = Some(cam_binding);
 
         // Unplug Cam B: index 1 is now `Capture screen 0`.
-        std::fs::write(
-            &devices_file,
+        probe.set_listing(
             "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
              [AVFoundation indev @ 0x1] [0] Cam A\n\
              [AVFoundation indev @ 0x1] [1] Capture screen 0\n",
-        )
-        .unwrap();
+        );
         let _topology_guard =
             crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
                 active_display_ids: Some(vec![111]),
@@ -50183,7 +50195,7 @@ mod tests {
         assert_eq!(cam_prespawn_err, CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE);
 
         let cam_refresh_err = refresh_macos_legacy_video_binding_before_args(
-            &fake_ffmpeg,
+            probe.path(),
             &cam_params,
             &mut cam_capture,
             &mut cam_binding_opt,
@@ -50192,8 +50204,12 @@ mod tests {
         .expect_err("camera-only refresh must refuse when old index became Capture screen 0")
         .to_string();
         assert_eq!(cam_refresh_err, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert_eq!(
+            probe.invocations(),
+            4,
+            "expected four device probes across resolve and refresh ({})",
+            probe.diagnostics()
+        );
     }
 
     /// Parallel `session_audio` tests inside the same `cargo test` binary
@@ -52448,6 +52464,7 @@ mod tests {
                 Path::new("/tmp/videorc-ring-stream.h264"),
                 EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
                 stream_output,
+                false,
                 Some(&ring()),
             )
             .unwrap();
@@ -54104,6 +54121,90 @@ mod tests {
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "copy").count(), 3);
     }
 
+    /// #3322: a D3D11 stream leg starts after the recording leg and both
+    /// count from audio sample zero, so FFmpeg keeps the distance between
+    /// their timestamps, and no leg's sound is moved on top of that. No other
+    /// bridge's arguments change.
+    #[test]
+    fn split_output_stream_leg_keeps_its_distance_from_the_recording_only_on_d3d11() {
+        const IN_PLACE: &str = "aresample=async=1:first_pts=0,apad";
+        const ADVANCED: &str =
+            "atrim=start=0.130,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,apad";
+        let mut params = base_params(true, true);
+        params.output.video = VideoSettings {
+            preset: VideoPreset::Record4k30,
+            width: 3840,
+            height: 2160,
+            fps: 30,
+            bitrate_kbps: 30_000,
+        };
+        let mut streaming = streaming_for(&[(
+            StreamPlatform::Youtube,
+            "rtmp://a.rtmp.youtube.com/live2",
+            "yt",
+        )]);
+        streaming.default_output_preset = VideoPreset::StreamSafe1080p30;
+        streaming.default_bitrate_kbps = 6000;
+        params.streaming = Some(streaming.clone());
+        let targets = stream_targets_from_streaming(&streaming).unwrap();
+        // The second session streams horizontal and vertical: the horizontal
+        // leg shares the recording's picture.
+        for (params, targets) in [(params, targets), simulcast_split_params(true)] {
+            for (output, d3d11) in [
+                (
+                    EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+                    true,
+                ),
+                (
+                    EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+                    false,
+                ),
+                (EncoderBridgeVideoOutput::VideoToolboxH264MpegTs, false),
+            ] {
+                let stream_output = recording_compositor_stream_output(&params, output)
+                    .unwrap()
+                    .expect("split stream output");
+                let args = bridge_compositor_split_output_ffmpeg_args_with_replay(
+                    &CaptureInputs {
+                        video: VideoInput::TestPattern,
+                        camera_device_name: None,
+                        microphone: Some(MicrophoneInput::SessionPcm {
+                            fifo_path: PathBuf::from("/tmp/videorc-isync-audio.f32le"),
+                        }),
+                    },
+                    &params,
+                    Some(Path::new("/tmp/videorc-isync.mkv")),
+                    &targets,
+                    Path::new("/tmp/videorc-isync-recording"),
+                    Path::new("/tmp/videorc-isync-stream"),
+                    output,
+                    stream_output,
+                    d3d11,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(ffmpeg_inputs(&args)[1], "/tmp/videorc-isync-recording");
+                assert_eq!(
+                    input_arg_value(&args, "/tmp/videorc-isync-stream", "-isync"),
+                    d3d11.then_some("1"),
+                    "{output:?}"
+                );
+                assert_eq!(
+                    args.iter().filter(|arg| *arg == "-isync").count(),
+                    usize::from(d3d11)
+                );
+                let filters: Vec<&str> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "-af")
+                    .map(|pair| pair[1].as_str())
+                    .collect();
+                let mut expected = vec![IN_PLACE];
+                expected.resize(targets.len() + 1, if d3d11 { IN_PLACE } else { ADVANCED });
+                assert_eq!(filters, expected, "{output:?}, D3D11 {d3d11}");
+            }
+        }
+    }
+
     #[test]
     fn split_output_bridge_args_reject_raw_video_input() {
         let mut params = base_params(true, true);
@@ -54483,7 +54584,7 @@ mod tests {
                 failed_generation: 7
             }
         );
-        phase.complete(7, 8).unwrap();
+        phase.complete(7, 8, 8).unwrap();
         assert_eq!(
             phase,
             WindowsD3d11RecoveryPhase::Recovered { generation: 8 }
@@ -54502,7 +54603,7 @@ mod tests {
         assert_eq!(phase, WindowsD3d11RecoveryPhase::Armed { generation: 12 });
 
         phase.begin(12).unwrap();
-        let skipped = phase.complete(12, 14).unwrap_err();
+        let skipped = phase.complete(12, 14, 14).unwrap_err();
         assert!(skipped.contains("expected generation 13"), "{skipped}");
         assert_eq!(phase, WindowsD3d11RecoveryPhase::Terminal);
 

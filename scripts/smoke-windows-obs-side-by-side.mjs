@@ -1647,7 +1647,9 @@ async function preflightVideorc({
       protectedOverlayWindowIds: [],
       ffmpegPath
     })
-    if (preview?.state !== 'live') {
+    // `starting`: the Studio's own start for Clips replaced this one; the wait
+    // below holds the screen to a live frame.
+    if (preview?.state !== 'live' && preview?.state !== 'starting') {
       throw new BlockedRunError(
         `Videorc source preflight did not become live: ${preview?.message ?? preview?.state ?? 'unknown'}`
       )

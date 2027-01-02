@@ -50,6 +50,11 @@ impl AppPaths {
         self.logs_dir().join("backend.log")
     }
 
+    /// Written once [`crate::log_tidy`] has been through the older log files.
+    pub fn log_tidied_file(&self) -> PathBuf {
+        self.logs_dir().join("tidied-1")
+    }
+
     /// S3.0d: the Rust app's journal of UI settings writes the store has not
     /// confirmed (the renderer kept one per window in `localStorage`).
     pub fn ui_settings_journal_file(&self) -> PathBuf {

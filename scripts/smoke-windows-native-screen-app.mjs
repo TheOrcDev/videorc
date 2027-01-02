@@ -39,6 +39,7 @@ import {
   SCENE_BACKGROUND_STAGE_INSET,
   SCENE_EDIT_SCREEN_TRANSFORM,
   sceneEditFrameRegions,
+  startFirstLiveWindowsScreen,
   windowsNativeScreenOutputPlan,
   windowsNativeScreenRecordingArtifactGates,
   windowsNativeScreenRequiresFinalDiagnostics
@@ -720,21 +721,24 @@ function failureMessage(error) {
 }
 
 async function startAvailableWindowsScreenPreview(ws, candidates) {
-  const failures = []
-  for (const candidate of candidates) {
-    const preview = await request(ws, timeoutMs, 'preview.screen.start', {
-      sources: { screenId: candidate.id, testPattern: false },
-      video,
-      protectedOverlayWindowIds: [],
-      ffmpegPath
-    })
-    if (preview?.state === 'live') {
-      return candidate
-    }
-    failures.push(`${candidate.id}: ${preview?.state} ${preview?.message ?? ''}`)
-    await request(ws, timeoutMs, 'preview.screen.stop')
+  const { screen, failures } = await startFirstLiveWindowsScreen(candidates, {
+    start: (candidate) =>
+      request(ws, timeoutMs, 'preview.screen.start', {
+        sources: { screenId: candidate.id, testPattern: false },
+        video,
+        protectedOverlayWindowIds: [],
+        ffmpegPath
+      }),
+    readStatus: () => request(ws, timeoutMs, 'preview.screen.status'),
+    stop: () => request(ws, timeoutMs, 'preview.screen.stop')
+  })
+  if (!screen) {
+    throw new Error(`No Windows native screen backend could start: ${failures.join('; ')}`)
   }
-  throw new Error(`No Windows native screen backend could start: ${failures.join('; ')}`)
+  for (const failure of failures) {
+    console.warn(`Windows native screen smoke WARNING: a screen could not start: ${failure}`)
+  }
+  return screen
 }
 
 async function waitForNativeScreenFrame(ws, sourceId) {

@@ -177,6 +177,9 @@ pub(crate) const STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY: &str =
 pub(crate) const STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY: &str =
     "stored_stream_credentials_purged";
 
+/// Written in the same transaction as [`tidy_session_texts`].
+const SESSION_TEXTS_TIDIED_SETTING_KEY: &str = "session_texts_tidied";
+
 /// Clears every stream credential from a capture request (the JSON of a
 /// `StartSessionParams`) before it is written to the database: each
 /// destination's `streamKey`, the `serverUrl` of a full-URL destination (the
@@ -324,15 +327,7 @@ fn purge_stored_stream_credentials(conn: &mut Connection) -> Result<StoredCreden
         return Ok(StoredCredentialsPurge::AlreadyDone);
     }
     if !setting_exists(conn, STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY)? {
-        let set_secure_delete = |conn: &Connection, value: i64| {
-            conn.pragma_update_and_check(None, "secure_delete", value, |row| row.get::<_, i64>(0))
-        };
-        let secure_delete: i64 =
-            conn.pragma_query_value(None, "secure_delete", |row| row.get(0))?;
-        set_secure_delete(conn, 1)?;
-        let scrub = scrub_stored_stream_credentials(conn);
-        set_secure_delete(conn, secure_delete)?;
-        scrub?;
+        with_secure_delete(conn, scrub_stored_stream_credentials)?;
     }
     let started = std::time::Instant::now();
     conn.execute_batch("VACUUM")?;
@@ -357,8 +352,63 @@ fn purge_stored_stream_credentials(conn: &mut Connection) -> Result<StoredCreden
     Ok(StoredCredentialsPurge::Done)
 }
 
-/// A database this open created has nothing to scrub or purge, so it gets
-/// both markers, in the transaction that creates its schema, and never runs
+/// Runs `work` with `secure_delete` on, which zeroes what it frees in the
+/// file, and sets it back to what it was, after an error too.
+fn with_secure_delete(
+    conn: &mut Connection,
+    work: impl FnOnce(&mut Connection) -> Result<()>,
+) -> Result<()> {
+    let set = |conn: &Connection, value: i64| {
+        conn.pragma_update_and_check(None, "secure_delete", value, |row| row.get::<_, i64>(0))
+    };
+    let before: i64 = conn.pragma_query_value(None, "secure_delete", |row| row.get(0))?;
+    set(conn, 1)?;
+    let done = work(conn);
+    set(conn, before)?;
+    done
+}
+
+/// Brings the texts older builds saved with a session to what this build
+/// saves, once. Only the text changes, and only where it has to.
+fn tidy_session_texts(conn: &mut Connection) -> Result<()> {
+    if setting_exists(conn, SESSION_TEXTS_TIDIED_SETTING_KEY)? {
+        return Ok(());
+    }
+    with_secure_delete(conn, |conn| {
+        let transaction = conn.transaction()?;
+        for table in ["health_events", "session_logs"] {
+            let mut texts = transaction.prepare(&format!(
+                "SELECT rowid, message FROM {table}
+                 WHERE message LIKE '%rtmp%://%' OR message LIKE '%srt://%'"
+            ))?;
+            let texts = texts
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)))?
+                .collect::<std::result::Result<Vec<(i64, String)>, _>>()?;
+            let mut update = transaction
+                .prepare(&format!("UPDATE {table} SET message = ?2 WHERE rowid = ?1"))?;
+            for (row, text) in texts {
+                let short = crate::state::redact_stream_urls(&text);
+                if short != text {
+                    update.execute(params![row, short])?;
+                }
+            }
+        }
+        transaction.execute(
+            "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?1, '1', ?2)",
+            params![SESSION_TEXTS_TIDIED_SETTING_KEY, Utc::now().to_rfc3339()],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    })?;
+    // The log's old frames go too, unless a reader still uses them.
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    Ok(())
+}
+
+/// A database this open created has nothing to scrub, purge or tidy, so it
+/// gets every marker, in the transaction that creates its schema, and never runs
 /// the scrub, the `VACUUM` or the checkpoint: every unit test and every new
 /// install opens one, and the purge's disk work there was pure load. A first
 /// open cut off before that commit leaves an empty file, which the next open
@@ -368,6 +418,7 @@ fn mark_new_database_purged(conn: &Connection) -> Result<()> {
     for key in [
         STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY,
         STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY,
+        SESSION_TEXTS_TIDIED_SETTING_KEY,
     ] {
         conn.execute(
             "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?1, '1', ?2)
@@ -5476,6 +5527,7 @@ impl Database {
         code: &str,
         message: &str,
     ) -> HealthEvent {
+        let message = &crate::state::redact_stream_urls(message);
         HealthEvent {
             id: Uuid::new_v4().to_string(),
             session_id: session_id.map(str::to_string),
@@ -5525,6 +5577,7 @@ impl Database {
         message: &str,
         source_id: Option<&str>,
     ) -> Result<SessionLogEntry> {
+        let message = &crate::state::redact_stream_urls(message);
         let permission_pane = permission_pane_for_log(code, message);
         let entry = SessionLogEntry {
             id: Uuid::new_v4().to_string(),
@@ -9327,9 +9380,13 @@ impl Database {
         if created_by_this_open {
             return Ok(());
         }
-        // A privacy cleanup never keeps the app from opening its data: what
-        // did not finish leaves its marker unwritten, and the next launch
-        // tries again.
+        // A cleanup never keeps the app from opening its data: what did not
+        // finish leaves its marker unwritten, and the next launch tries again.
+        if let Err(error) = tidy_session_texts(&mut conn) {
+            tracing::warn!(
+                "Older session texts were not tidied; the next launch tries again: {error:#}"
+            );
+        }
         match purge_stored_stream_credentials(&mut conn) {
             Ok(StoredCredentialsPurge::CheckpointBusy) => tracing::warn!(
                 "Stream credentials older builds stored are scrubbed, but the write-ahead log could not be emptied (busy); the next launch retries"
@@ -14907,6 +14964,191 @@ mod tests {
         );
     }
 
+    /// Every row of both tables, every column but the text, and the texts.
+    fn session_texts(database: &Database) -> (Vec<Vec<Value>>, Vec<String>) {
+        let conn = database.lock().unwrap();
+        let (mut others, mut texts) = (Vec::new(), Vec::new());
+        for sql in [
+            "SELECT message, rowid, id, session_id, level, code, permission_pane, created_at
+             FROM health_events ORDER BY rowid",
+            "SELECT message, rowid, id, session_id, level, code, source_id, permission_pane,
+                    created_at
+             FROM session_logs ORDER BY rowid",
+        ] {
+            let mut statement = conn.prepare(sql).unwrap();
+            let columns = statement.column_count();
+            let mut rows = statement.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                texts.push(row.get(0).unwrap());
+                others.push((1..columns).map(|at| row.get(at).unwrap()).collect());
+            }
+        }
+        (others, texts)
+    }
+
+    /// `texts` in both tables, as an older build wrote them.
+    fn as_before_the_texts_were_tidied(database: &Database, texts: &[&str]) {
+        database
+            .create_session(&sample_session("session-1"))
+            .unwrap();
+        database
+            .delete_setting(SESSION_TEXTS_TIDIED_SETTING_KEY)
+            .unwrap();
+        let mut conn = database.lock().unwrap();
+        let transaction = conn.transaction().unwrap();
+        for (index, text) in texts.iter().enumerate() {
+            transaction
+                .execute(
+                    "INSERT INTO health_events (id, session_id, level, code, message, permission_pane, created_at)
+                     VALUES (?1, 'session-1', '\"warn\"', 'ffmpeg-warning', ?2, NULL, ?1)",
+                    params![format!("event-{index}"), text],
+                )
+                .unwrap();
+            transaction
+                .execute(
+                    "INSERT INTO session_logs (id, session_id, level, code, message, source_id, permission_pane, created_at)
+                     VALUES (?1, 'session-1', '\"warn\"', 'ffmpeg-warning', ?2, 'screen:1', NULL, ?1)",
+                    params![format!("log-{index}"), text],
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+    }
+
+    const OLDER_TEXTS: [(&str, &str); 9] = [
+        ("a plain text", "a plain text"),
+        (
+            "see https://h.test/a?b=c and srt files",
+            "see https://h.test/a?b=c and srt files",
+        ),
+        (
+            "Error opening rtmp://h.test/live/canary: refused",
+            "Error opening rtmp://h.test/live/••••: refused",
+        ),
+        (
+            "to rtmps://h.test:443/live/canary/more x",
+            "to rtmps://h.test:443/live/•••• x",
+        ),
+        (
+            "to RTMP://h.test/app/canary?sign=a/b x",
+            "to rtmp://h.test/app/••••?•••• x",
+        ),
+        (
+            "to rtmp://h.test/live/canary?sign=a/•••• x",
+            "to rtmp://h.test/live/••••?•••• x",
+        ),
+        (
+            "to rtmp://h.test/live/canary/•••• x",
+            "to rtmp://h.test/live/•••• x",
+        ),
+        ("to rtmp://h.test?canary x", "to rtmp://h.test?•••• x"),
+        (
+            "'[f=flv]srt://h.test:9000?streamid=canary' x",
+            "'[f=flv]srt://h.test:9000?••••' x",
+        ),
+    ];
+
+    #[test]
+    fn older_session_texts_are_tidied_once() {
+        let directory = TestTempDir::new("session-texts-tidied");
+        let path = directory.join("videorc.sqlite3");
+        let database = Database::open_file_for_tests(&path);
+        as_before_the_texts_were_tidied(&database, &OLDER_TEXTS.map(|(text, _)| text));
+        let (others, _) = session_texts(&database);
+        assert_eq!(others.len(), 2 * OLDER_TEXTS.len());
+        assert!(contains_bytes(&database_file_bytes(&path), "canary"));
+
+        let secure_delete = |database: &Database| -> i64 {
+            let conn = database.lock().unwrap();
+            conn.pragma_query_value(None, "secure_delete", |row| row.get(0))
+                .unwrap()
+        };
+        let before = secure_delete(&database);
+        database.migrate().unwrap();
+
+        let short = OLDER_TEXTS.map(|(_, short)| short);
+        assert_eq!(
+            session_texts(&database),
+            (
+                others.clone(),
+                [short, short]
+                    .concat()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            )
+        );
+        assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
+        assert_eq!(secure_delete(&database), before);
+        assert!(setting_text(&database, SESSION_TEXTS_TIDIED_SETTING_KEY).is_some());
+
+        // Once: the next open doesn't look at the rows again.
+        database
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE session_logs SET message = 'rtmp://h.test/live/later'",
+                [],
+            )
+            .unwrap();
+        let after = session_texts(&database);
+        database.migrate().unwrap();
+        assert_eq!(session_texts(&database), after);
+    }
+
+    #[test]
+    fn a_tidy_that_fails_changes_nothing_and_runs_again() {
+        let directory = TestTempDir::new("session-texts-tidy-fails");
+        let database = Database::open_file_for_tests(&directory.join("videorc.sqlite3"));
+        as_before_the_texts_were_tidied(&database, &OLDER_TEXTS.map(|(text, _)| text));
+        let before = session_texts(&database);
+        database
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER not_now BEFORE UPDATE ON session_logs
+                 BEGIN SELECT RAISE(ABORT, 'not now'); END;",
+            )
+            .unwrap();
+
+        database.migrate().unwrap();
+        assert_eq!(session_texts(&database), before);
+        assert_eq!(
+            setting_text(&database, SESSION_TEXTS_TIDIED_SETTING_KEY),
+            None
+        );
+
+        database
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER not_now;")
+            .unwrap();
+        database.migrate().unwrap();
+        assert!(!session_texts(&database).1.concat().contains("canary"));
+        assert!(setting_text(&database, SESSION_TEXTS_TIDIED_SETTING_KEY).is_some());
+    }
+
+    /// What the one open costs with many saved texts, one in ten of them with
+    /// an address. Prints the figures.
+    #[test]
+    #[ignore = "timing probe; run with --ignored --nocapture"]
+    fn session_texts_tidy_cost_probe() {
+        let directory = TestTempDir::new("session-texts-tidy-cost");
+        let database = Database::open_file_for_tests(&directory.join("videorc.sqlite3"));
+        let texts: Vec<&str> = (0..50_000)
+            .map(|index| match index % 10 {
+                0 => "Error opening rtmp://h.test/live/canary/more: refused",
+                _ => "frame= 1200 fps= 60 q=23.0 size= 10240KiB time=00:00:20.00",
+            })
+            .collect();
+        as_before_the_texts_were_tidied(&database, &texts);
+        for open in ["the first open", "the next one"] {
+            let started = std::time::Instant::now();
+            database.migrate().unwrap();
+            eprintln!("{open}, 100,000 rows: {} ms", started.elapsed().as_millis());
+        }
+    }
+
     static PURGE_TRACED_STATEMENTS: AtomicUsize = AtomicUsize::new(0);
 
     fn count_purge_statement(event: TraceEvent<'_>) {
@@ -14953,6 +15195,7 @@ mod tests {
         for key in [
             STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY,
             STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY,
+            SESSION_TEXTS_TIDIED_SETTING_KEY,
         ] {
             assert!(setting_text(&database, key).is_some(), "{key}");
         }
@@ -15724,6 +15967,50 @@ mod tests {
             session.session_logs[0].source_id.as_deref(),
             Some("screen:avfoundation:1")
         );
+    }
+
+    #[test]
+    fn saved_texts_keep_short_addresses() {
+        let database = test_database();
+        database
+            .create_session(&sample_session("session-1"))
+            .unwrap();
+        for (address, short) in [
+            ("rtmp://h.test/live/canary/more", "rtmp://h.test/live/••••"),
+            (
+                "RTMP://h.test/live/canary?sign=a/b",
+                "rtmp://h.test/live/••••?••••",
+            ),
+            ("rtmps://h.test?canary", "rtmps://h.test?••••"),
+            (
+                "srt://h.test:9000?streamid=canary",
+                "srt://h.test:9000?••••",
+            ),
+        ] {
+            let text = format!("Error opening {address}: refused");
+            let short = format!("Error opening {short}: refused");
+            let event = database
+                .add_health_event(
+                    Some("session-1"),
+                    HealthLevel::Warn,
+                    "ffmpeg-warning",
+                    &text,
+                )
+                .unwrap();
+            let entry = database
+                .add_session_log(
+                    "session-1",
+                    HealthLevel::Warn,
+                    "ffmpeg-warning",
+                    &text,
+                    None,
+                )
+                .unwrap();
+            assert_eq!((&event.message, &entry.message), (&short, &short));
+        }
+        let saved = serde_json::to_string(&database.list_sessions(1).unwrap()).unwrap();
+        assert!(saved.contains("rtmp://h.test/live/••••"));
+        assert!(!saved.contains("canary"));
     }
 
     #[test]
@@ -20468,25 +20755,18 @@ mod tests {
 
     #[test]
     fn a_webm_video_takeover_imports() {
-        let Some(ffmpeg) = video_fixture_ffmpeg(&["libvpx-vp9", "libopus"]) else {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&[]) else {
             return;
         };
         let dir = TestTempDir::new("video-takeover-webm");
         let source = dir.join("b-roll.webm");
-        make_video_fixture(
-            &ffmpeg,
+        // Pre-encoded VP9 + Opus fixture: the shipped macOS LGPL FFmpeg
+        // decodes WebM natively without bundling libvpx/libopus encoders.
+        std::fs::write(
             &source,
-            "1",
-            &[
-                "-c:v",
-                "libvpx-vp9",
-                "-deadline",
-                "realtime",
-                "-c:a",
-                "libopus",
-            ]
-            .map(String::from),
-        );
+            include_bytes!("../tests/fixtures/video-takeover.webm"),
+        )
+        .expect("write webm fixture");
         let database = test_database();
         let screen = database
             .import_screen_video(source.to_str().unwrap(), &ffmpeg)

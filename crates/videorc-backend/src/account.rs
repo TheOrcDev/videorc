@@ -178,7 +178,7 @@ pub async fn complete_sign_in(
         Err(error) if is_sign_in_superseded(&error) => Err(error),
         Err(error) => {
             // Never log the authorization code or verifier — only the error context.
-            eprintln!("videorc sign-in failed: {error:#}");
+            tracing::warn!("videorc sign-in failed: {error:#}");
             if dev_build {
                 Ok(complete_mock_sign_in(state, true).unwrap_or_else(signed_out_account))
             } else {
@@ -435,12 +435,12 @@ pub async fn prepare_account_refresh(identity: AccountRefreshIdentity) -> Prepar
                 Err(error) => {
                     // Transient failure — retain the cached account rather than
                     // interpreting transport failure as sign-out.
-                    eprintln!("videorc session check failed: {error:#}");
+                    tracing::warn!("videorc session check failed: {error:#}");
                     PreparedAccountRefreshOutcome::KeepCachedAccount
                 }
             },
             Err(error) => {
-                eprintln!("videorc session client initialization failed: {error:#}");
+                tracing::warn!("videorc session client initialization failed: {error:#}");
                 PreparedAccountRefreshOutcome::KeepCachedAccount
             }
         },
