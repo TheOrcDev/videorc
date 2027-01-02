@@ -583,7 +583,7 @@ impl SidekickScreen {
             connected: matches!(*self.backend_state.borrow(), BackendState::Ready { .. }),
             chat_session: self.chat_session.clone(),
             enabled: self.settings.as_ref().is_some_and(|s| s.enabled),
-            entitled: self.entitled,
+            entitled: self.entitled || crate::app::ai_keys::sidekick_on_own_key(),
             consented: self.consented,
         }
     }
@@ -654,9 +654,17 @@ impl SidekickScreen {
         cx: &mut Context<Self>,
     ) {
         let studio = self.studio.clone();
+        let mut own_key = crate::app::ai_keys::watch_sidekick();
         cx.spawn(async move |this, cx| {
             loop {
                 tokio::select! {
+                    changed = own_key.changed() => {
+                        if changed.is_err() { break; }
+                        let _ = this.update(cx, |screen, cx| {
+                            screen.sync_start(cx);
+                            cx.notify();
+                        });
+                    }
                     changed = studio_rx.changed() => {
                         if changed.is_err() { break; }
                         let _ = this.update(cx, |screen, cx| {
@@ -837,13 +845,29 @@ impl SidekickScreen {
         .detach();
     }
 
+    /// What only Videorc's cloud can do: voice commands, automatic posts,
+    /// rules. On an own key it is locked with its own reason, Premium or not.
+    fn cloud_view(&self, on_own_key: &str) -> LiveView {
+        let mut view = self.view();
+        if crate::app::ai_keys::sidekick_on_own_key() {
+            view.unlock = Some(Unlock {
+                action: None,
+                reason: on_own_key.to_string(),
+            });
+        }
+        view
+    }
+
     fn view(&self) -> LiveView {
+        // Plan 285: reading chat on an own key needs no sign-in, no Premium
+        // and no OK for Videorc's cloud. It has an OK of its own.
+        let own_key = crate::app::ai_keys::sidekick_on_own_key();
         live_view(LiveInput {
             settings_known: self.settings.is_some(),
             enabled: self.settings.as_ref().map(|s| s.enabled).unwrap_or(false),
-            signed_in: self.signed_in,
-            entitled: self.entitled,
-            consented: self.consented,
+            signed_in: self.signed_in || own_key,
+            entitled: self.entitled || own_key,
+            consented: self.consented || own_key,
             live: self.live,
             state: Some(&self.state),
         })
@@ -1345,7 +1369,7 @@ impl SidekickScreen {
     }
 
     pub(crate) fn set_live(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if on && !self.consented {
+        if on && !self.consented && !crate::app::ai_keys::sidekick_on_own_key() {
             self.pending_on = true;
             self.consent.open(window, cx);
             cx.notify();
@@ -1703,6 +1727,7 @@ impl Render for SidekickScreen {
         let overview = OverviewState {
             view: &view,
             listen,
+            own_key: crate::app::ai_keys::sidekick_on_own_key(),
             consented: self.consented,
             cloud_uses: cloud_ai_uses(),
             cloud_keeps: CLOUD_AI_KEEPS,
@@ -1726,7 +1751,15 @@ impl Render for SidekickScreen {
                     .studio
                     .read_ui_settings(families::cohost_sensitivity)
                     .as_str();
-                render_chat(&view, settings, sensitivity, widgets, errors, window, cx)
+                render_chat(
+                    &self.cloud_view(words::CHAT_ON_OWN_KEY),
+                    settings,
+                    sensitivity,
+                    widgets,
+                    errors,
+                    window,
+                    cx,
+                )
             }
             Tab::Community => {
                 let preview = self.render_community_preview(window, cx);
@@ -1742,7 +1775,14 @@ impl Render for SidekickScreen {
             Tab::Voice => {
                 let paused = command_availability_lines(self.state.command_availability.as_ref());
                 let rows = remove_messages_rows(&self.studio.platforms_now());
-                render_voice(&view, settings, &paused, &rows, window, cx)
+                render_voice(
+                    &self.cloud_view(words::VOICE_ON_OWN_KEY),
+                    settings,
+                    &paused,
+                    &rows,
+                    window,
+                    cx,
+                )
             }
             Tab::Reports => {
                 let reports = self.reports.as_ref().expect("reports state");

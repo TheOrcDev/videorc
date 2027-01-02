@@ -1686,7 +1686,7 @@ async fn watchdog(
     let mut bounds_session = None;
     // P141/P146: since when the feed has been trying to open (the start,
     // the last loss, or Retry), and how many of its sessions had failed then.
-    let mut opening_since = Instant::now();
+    let mut opening_since = tokio::time::Instant::now();
     let mut failures_at_opening = 0_u64;
     let mut last_frames_rendered: Option<u64> = None;
     let mut last_presented: Option<u64> = None;
@@ -1749,7 +1749,7 @@ async fn watchdog(
             let rearmed = rearm.load(Ordering::Relaxed);
             if rearmed != seen_rearm {
                 seen_rearm = rearmed;
-                opening_since = Instant::now();
+                opening_since = tokio::time::Instant::now();
                 failures_at_opening = t.failed_sessions;
             }
             let reason = t
@@ -1781,13 +1781,26 @@ async fn watchdog(
                 PARKED_REASON
             };
             // Held down on purpose: the opening starts again at the resume.
-            opening_since = Instant::now();
+            opening_since = tokio::time::Instant::now();
             failures_at_opening = t.failed_sessions;
             publish(
                 base(Phase::Starting, Some(reason.to_string())),
                 &mut current,
             );
             continue;
+        }
+        // #3631: the engine came back, but a performance check holds the
+        // Preview before its first picture. What the lost engine left on
+        // screen ("Preview failed") is over, and the time under the check
+        // is no part of the opening: it starts when the check ends. Only
+        // with a live surface, so one that is refused still says it failed.
+        let no_picture_yet = !was_connected || matches!(mode, Mode::FirstFrame { .. });
+        if t.held_by_check && t.surface_live && no_picture_yet {
+            opening_since = tokio::time::Instant::now();
+            failures_at_opening = t.failed_sessions;
+            if matches!(current.phase, Phase::Fallback | Phase::Disconnected) {
+                publish(base(Phase::Starting, None), &mut current);
+            }
         }
         if t.hidden_by_host || t.held_by_check || t.resting {
             // The host hid the video on purpose (its page is away, a dialog
@@ -1815,7 +1828,7 @@ async fn watchdog(
         let rearmed = rearm.load(Ordering::Relaxed);
         if rearmed != seen_rearm {
             // Retry preview: opening starts again too.
-            opening_since = Instant::now();
+            opening_since = tokio::time::Instant::now();
             failures_at_opening = t.failed_sessions;
         }
         if !was_connected || rearmed != seen_rearm {
@@ -1962,7 +1975,7 @@ async fn watchdog(
         }
         if next.phase == Phase::Presenting {
             // A frame shows: a later loss opens from here.
-            opening_since = Instant::now();
+            opening_since = tokio::time::Instant::now();
             failures_at_opening = t.failed_sessions;
         }
         publish(next, &mut current);
@@ -2277,6 +2290,136 @@ mod tests {
         tokio::time::sleep(TICK * 5).await;
         assert!(healed(&mut inbox), "a frozen screen still heals");
         holding.abort();
+        task.abort();
+    }
+
+    /// #3631: a restart of the engine left "Preview failed" on screen for as
+    /// long as a performance check then held the Preview, 50 s in one start.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_after_an_engine_restart_shows_the_preview_opening_not_failed() {
+        let phase_after = |change: fn(&mut Telemetry), telemetry: &Arc<Mutex<Telemetry>>| {
+            change(&mut telemetry.lock().unwrap());
+            tokio::time::sleep(TICK * 3)
+        };
+        let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, status) = watch::channel(PreviewStatus::initial());
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(|_| {}),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let phase = || status.borrow().phase;
+
+        // The engine is lost for longer than an opening may take.
+        telemetry.lock().unwrap().failed_sessions = 1;
+        tokio::time::sleep(Duration::from_millis(
+            Budgets::FIRST_FRAME.declare_fallback_after_ms + 1_000,
+        ))
+        .await;
+        assert_eq!(phase(), Phase::Fallback);
+
+        // Connected again under the check, but the surface is not up: a
+        // surface that is refused keeps saying so.
+        phase_after(
+            |t| {
+                t.connected = true;
+                t.held_by_check = true;
+            },
+            &telemetry,
+        )
+        .await;
+        assert_eq!(phase(), Phase::Fallback);
+
+        phase_after(|t| t.surface_live = true, &telemetry).await;
+        assert_eq!(phase(), Phase::Starting, "it opens; the check holds it");
+
+        // The check ends: the old failure does not come back while the
+        // first picture is on its way.
+        phase_after(|t| t.held_by_check = false, &telemetry).await;
+        assert_ne!(phase(), Phase::Fallback);
+        task.abort();
+    }
+
+    /// Neon's reading of #3634: the time under a long check counted as time
+    /// spent opening, so one failed session right after it said "Preview
+    /// failed" at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_check_is_no_part_of_the_time_the_preview_may_take_to_open() {
+        let budget = Duration::from_millis(Budgets::FIRST_FRAME.declare_fallback_after_ms);
+        let mut initial = Telemetry::default();
+        initial.connected = true;
+        initial.surface_live = true;
+        initial.held_by_check = true;
+        let telemetry = Arc::new(Mutex::new(initial));
+        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, status) = watch::channel(PreviewStatus::initial());
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(|_| {}),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let phase = || status.borrow().phase;
+
+        tokio::time::sleep(budget * 3).await;
+        assert_eq!(phase(), Phase::Starting);
+
+        // The check ends, and the session fails before the first picture.
+        telemetry.lock().unwrap().held_by_check = false;
+        tokio::time::sleep(TICK * 3).await;
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.connected = false;
+            t.surface_live = false;
+            t.failed_sessions += 1;
+        }
+        tokio::time::sleep(TICK * 3).await;
+        assert_eq!(phase(), Phase::Disconnected, "the feed tries again first");
+
+        // Still nothing after the full time: now it has failed.
+        tokio::time::sleep(budget).await;
+        assert_eq!(phase(), Phase::Fallback);
+        task.abort();
+    }
+
+    /// The other side of it: a check never takes a running Preview back to
+    /// its start.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_leaves_a_running_preview_as_it_is() {
+        let mut initial = Telemetry::default();
+        initial.connected = true;
+        initial.surface_live = true;
+        initial.presenter_attached = true;
+        initial.cpu_ring_open = true;
+        initial.presented_frame_id = 1;
+        initial.presented_scene_revision = Some(1);
+        initial.renderer_scene_revision = Some(1);
+        initial.metal_target_present = true;
+        let telemetry = Arc::new(Mutex::new(initial));
+        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, status) = watch::channel(PreviewStatus::initial());
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(|_| {}),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        tokio::time::sleep(TICK / 2).await;
+        assert_eq!(status.borrow().phase, Phase::Presenting);
+        telemetry.lock().unwrap().held_by_check = true;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(status.borrow().phase, Phase::Presenting);
         task.abort();
     }
 

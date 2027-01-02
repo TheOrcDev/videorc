@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +24,153 @@ use crate::screen_capture::DisplayFacts;
 const SCHEMA_VERSION: u32 = 2;
 const SECRET_REDACTION: &str = "<redacted:secret>";
 const DATABASE_PATH_REDACTION: &str = "<redacted:database-path>";
+
+/// How long an export waits for its parts (#3200). They are read side by
+/// side, so an export takes at most the longest of them and then the write:
+/// [`ExportLimits::worst_case`].
+#[derive(Debug, Clone, Copy)]
+pub struct ExportLimits {
+    /// What the backend holds in memory, its database, its files and the facts
+    /// about the machine: milliseconds each, unless the disk is busy or one is
+    /// stuck.
+    pub quick: Duration,
+    /// `ffmpeg -version`: the health check's own limit.
+    pub ffmpeg: Duration,
+    /// The device list: maybe the rest of a run in flight and then a fresh
+    /// one, and macOS gives the FFmpeg probe inside a run 6 s.
+    pub devices: Duration,
+    /// Redacting the bundle and writing the file.
+    pub write: Duration,
+}
+
+pub const EXPORT_LIMITS: ExportLimits = ExportLimits {
+    quick: Duration::from_secs(5),
+    ffmpeg: crate::FFMPEG_STATUS_LIMIT,
+    devices: Duration::from_secs(8),
+    write: Duration::from_secs(5),
+};
+
+impl ExportLimits {
+    pub const fn worst_case(&self) -> Duration {
+        let mut longest = self.quick;
+        if self.ffmpeg.as_millis() > longest.as_millis() {
+            longest = self.ffmpeg;
+        }
+        if self.devices.as_millis() > longest.as_millis() {
+            longest = self.devices;
+        }
+        longest.saturating_add(self.write)
+    }
+}
+
+/// How one part of the bundle was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportSectionOutcome {
+    Done,
+    /// It had no answer at its limit; the bundle went without it.
+    TimedOut,
+    /// It ended before its limit without an answer: its read failed or
+    /// panicked, or an earlier export's read of the same part is still stuck.
+    NotRead,
+}
+
+/// One part of the bundle, by the name it has there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSection {
+    pub name: &'static str,
+    pub duration_ms: u64,
+    pub outcome: ExportSectionOutcome,
+}
+
+/// Reads the parts of one export and keeps how long each took.
+#[derive(Debug, Default)]
+pub struct ExportSections(Mutex<Vec<ExportSection>>);
+
+impl ExportSections {
+    /// `section`'s answer, or `None` once `limit` is over.
+    ///
+    /// It runs on a blocking thread, so one that blocks (a file, the secrets
+    /// store, starting a process) holds no async worker and cannot hold the
+    /// export. At the limit a section that waits is dropped, which also stops
+    /// an FFmpeg it started. One that is blocked cannot be stopped: it keeps
+    /// its thread until the call returns, and its answer goes nowhere.
+    ///
+    /// It never times out under tokio's paused clock, which does not move on
+    /// by itself while a `spawn_blocking` task runs, so a test of a stuck part
+    /// uses real time.
+    pub async fn read<T: Send + 'static>(
+        &self,
+        name: &'static str,
+        limit: Duration,
+        section: impl Future<Output = Option<T>> + Send + 'static,
+    ) -> Option<T> {
+        let started = std::time::Instant::now();
+        let runtime = tokio::runtime::Handle::current();
+        let reading = tokio::task::spawn_blocking(move || {
+            runtime.block_on(async { tokio::time::timeout(limit, section).await.ok().flatten() })
+        });
+        let answer = match tokio::time::timeout(limit, reading).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => None,
+        };
+        let elapsed = started.elapsed();
+        let outcome = match &answer {
+            Some(_) => ExportSectionOutcome::Done,
+            None if elapsed >= limit => ExportSectionOutcome::TimedOut,
+            None => ExportSectionOutcome::NotRead,
+        };
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ExportSection {
+                name,
+                duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                outcome,
+            });
+        answer
+    }
+
+    /// Every part read, the slowest first.
+    pub fn finish(self) -> Vec<ExportSection> {
+        let mut sections = self.0.into_inner().unwrap_or_else(PoisonError::into_inner);
+        sections.sort_by_key(|section| std::cmp::Reverse(section.duration_ms));
+        sections
+    }
+}
+
+/// The parts of one export for the backend log, on one line.
+pub fn export_sections_summary(sections: &[ExportSection]) -> String {
+    let parts: Vec<_> = sections
+        .iter()
+        .map(|section| {
+            let mark = match section.outcome {
+                ExportSectionOutcome::Done => "",
+                ExportSectionOutcome::TimedOut => " (timed out)",
+                ExportSectionOutcome::NotRead => " (not read)",
+            };
+            format!("{} {} ms{mark}", section.name, section.duration_ms)
+        })
+        .collect();
+    parts.join(", ")
+}
+
+/// `write` off the async workers, or an error at `limit`. A write that is
+/// stuck keeps its thread, and may still finish the file, whole
+/// ([`write_whole`]), after the export has said it failed.
+pub async fn write_within<T: Send + 'static>(
+    limit: Duration,
+    write: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(write)).await {
+        Ok(written) => written.context("Writing the support bundle stopped unexpectedly")?,
+        Err(_) => bail!(
+            "The support bundle was not written within {} seconds",
+            limit.as_secs()
+        ),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,8 +207,9 @@ pub struct SupportBundleExportInput {
     pub displays: SupportBundleDisplays,
     pub last_audio_meter: Option<AudioMeterSampleSnapshot>,
     pub entitlements: EntitlementsSnapshot,
-    pub recording: RecordingStatus,
-    pub diagnostics: DiagnosticStats,
+    /// `None`, here and below: not read in time, see `export_sections`.
+    pub recording: Option<RecordingStatus>,
+    pub diagnostics: Option<DiagnosticStats>,
     pub logs: Vec<BackendLogEvent>,
     pub sessions: Vec<SessionSummary>,
     /// What this machine measured in the performance check. Secret- and
@@ -69,12 +219,18 @@ pub struct SupportBundleExportInput {
     pub metrics_journal: Option<Vec<Value>>,
     /// The Videorc account as the desktop holds it, against the secrets store
     /// (plan 215 A6).
-    pub account: SupportBundleAccount,
+    pub account: Option<SupportBundleAccount>,
     /// The chat provider rows as they stand (plan 215 A6).
-    pub live_chat: SupportBundleLiveChat,
+    pub live_chat: Option<SupportBundleLiveChat>,
     /// The computer: OS, CPU, memory, GPUs and drivers, and its power state
     /// when the bundle was made (#3113). `None` leaves the section out.
     pub machine: Option<crate::machine_facts::MachineFacts>,
+    /// How each part above was read (#3200).
+    pub export_sections: Vec<ExportSection>,
+    /// Extra secret values scrubbed by exact match (plain, URL-encoded, and
+    /// JSON-escaped) before shape matching and in the final pass over the
+    /// finished file (plan 285 S1). Values shorter than 8 bytes are ignored.
+    pub known_secrets: Vec<String>,
 }
 
 /// The Videorc account as the support bundle sees it (plan 215 A6): whether
@@ -219,6 +375,9 @@ pub struct SupportBundle {
     /// #3113: the computer and its power state at export.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine: Option<Value>,
+    /// #3200: how long each part of this bundle took to read, the slowest
+    /// first, and which ran out of time and are missing here.
+    pub export_sections: Vec<ExportSection>,
     pub redaction_summary: SupportBundleRedactionSummary,
 }
 
@@ -297,17 +456,33 @@ pub fn export_support_bundle(input: SupportBundleExportInput) -> Result<SupportB
         )
     })?;
 
-    let bundle = build_support_bundle(input)?;
+    let known_secrets = input.known_secrets.clone();
+    let mut bundle = build_support_bundle(input)?;
     let filename = format!(
         "videorc-support-bundle-{}.json",
         Utc::now().format("%Y%m%d-%H%M%SZ")
     );
     let path = directory.join(filename);
-    let json = serde_json::to_vec_pretty(&bundle)?;
-    std::fs::write(&path, json)
+    let raw_json = serde_json::to_string_pretty(&bundle)?;
+    let (final_json, extra_redactions) = scrub_finished_bundle_json(&raw_json, &known_secrets);
+    let had_extra = extra_redactions != SupportBundleRedactionSummary::default();
+    bundle.redaction_summary.merge(extra_redactions);
+    let json = if had_extra {
+        let updated = serde_json::to_string_pretty(&bundle)?;
+        scrub_finished_bundle_json(&updated, &known_secrets).0
+    } else {
+        final_json
+    };
+    write_whole(&path, json.as_bytes())
         .with_context(|| format!("Could not write support bundle {}", path.display()))?;
 
     let mut sections = included_sections();
+    sections.retain(|name| {
+        !bundle
+            .export_sections
+            .iter()
+            .any(|part| part.name == name && part.outcome != ExportSectionOutcome::Done)
+    });
     if bundle.metrics_journal.is_some() {
         sections.push("metricsJournal".into());
     }
@@ -324,8 +499,41 @@ pub fn export_support_bundle(input: SupportBundleExportInput) -> Result<SupportB
     })
 }
 
+/// Writes beside `path` and renames once complete, so a file with a bundle's
+/// name is never cut short, whenever the write is given up on or ends.
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let staged = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| {
+        let mut file = std::fs::File::create(&staged)?;
+        file.write_all(bytes)?;
+        // On the disk before it takes the bundle's name.
+        file.sync_all()?;
+        drop(file);
+        crate::atomic_file::replace_file(&staged, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    written
+}
+
+/// A part of the bundle, or a mark in its place when it was not read. Only
+/// `recording`, `diagnostics`, `account` and `liveChat` are marked this way;
+/// `devices` carries a warning and `health.ffmpeg` its timed-out message. An
+/// unread `sessions`, `displays`, `displays.captured`, `lastAudioMeter`,
+/// `performanceCheck`, `metricsJournal` or `machine` is empty, null or absent
+/// in its place: only `exportSections` tells it from an empty answer.
+fn section_value<T: Serialize>(section: Option<T>) -> Result<Value> {
+    Ok(match section {
+        Some(section) => serde_json::to_value(section)?,
+        None => serde_json::json!({ "notRead": true }),
+    })
+}
+
 pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBundle> {
     let mut redaction_summary = SupportBundleRedactionSummary::default();
+    let secret_needles = known_secret_needles(&input.known_secrets);
     // Resolve the reported app version ONCE: the Electron app version when the
     // renderer forwarded it, else the crate version — never empty (plan 024 S2).
     let app_version = input
@@ -345,13 +553,13 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
         );
     }
     let mut entitlements = serde_json::to_value(input.entitlements)?;
-    let mut recording = serde_json::to_value(input.recording)?;
-    let mut diagnostics = serde_json::to_value(input.diagnostics)?;
+    let mut recording = section_value(input.recording)?;
+    let mut diagnostics = section_value(input.diagnostics)?;
     let mut renderer_diagnostics = input.renderer_diagnostics;
     let mut displays = serde_json::to_value(input.displays)?;
     let mut logs = serde_json::to_value(input.logs)?;
-    let mut account = serde_json::to_value(input.account)?;
-    let mut live_chat = serde_json::to_value(input.live_chat)?;
+    let mut account = section_value(input.account)?;
+    let mut live_chat = section_value(input.live_chat)?;
     let mut machine = input.machine.map(serde_json::to_value).transpose()?;
     let mut windows_mf_probe = match crate::windows_mf_probe::load_report(&input.database_path) {
         Ok(report) => report.map(serde_json::to_value).transpose()?,
@@ -360,36 +568,50 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
         ),
     };
     if let Some(report) = windows_mf_probe.as_mut() {
-        redact_value(report, &mut redaction_summary);
+        redact_value_with_secrets(report, &secret_needles, &mut redaction_summary);
     }
 
-    redact_value(&mut health, &mut redaction_summary);
-    redact_value(&mut entitlements, &mut redaction_summary);
-    redact_value(&mut recording, &mut redaction_summary);
-    redact_value(&mut diagnostics, &mut redaction_summary);
+    redact_value_with_secrets(&mut health, &secret_needles, &mut redaction_summary);
+    redact_value_with_secrets(&mut entitlements, &secret_needles, &mut redaction_summary);
+    redact_value_with_secrets(&mut recording, &secret_needles, &mut redaction_summary);
+    redact_value_with_secrets(&mut diagnostics, &secret_needles, &mut redaction_summary);
     if let Some(value) = renderer_diagnostics.as_mut() {
-        redact_value(value, &mut redaction_summary);
+        redact_value_with_secrets(value, &secret_needles, &mut redaction_summary);
     }
-    redact_value(&mut displays, &mut redaction_summary);
-    redact_value(&mut logs, &mut redaction_summary);
+    redact_value_with_secrets(&mut displays, &secret_needles, &mut redaction_summary);
+    redact_value_with_secrets(&mut logs, &secret_needles, &mut redaction_summary);
     // Booleans pass the redactor untouched, so `tokenPresent` survives its
     // "token" key; a store error is a message like any other.
-    redact_value(&mut account, &mut redaction_summary);
-    redact_value(&mut live_chat, &mut redaction_summary);
+    redact_value_with_secrets(&mut account, &secret_needles, &mut redaction_summary);
+    redact_value_with_secrets(&mut live_chat, &secret_needles, &mut redaction_summary);
     // Device and plan names only, but every section passes the redactor.
     if let Some(value) = machine.as_mut() {
-        redact_value(value, &mut redaction_summary);
+        redact_value_with_secrets(value, &secret_needles, &mut redaction_summary);
     }
     let mut metrics_journal = input.metrics_journal.map(Value::Array);
     if let Some(lines) = metrics_journal.as_mut() {
-        redact_value(lines, &mut redaction_summary);
+        redact_value_with_secrets(lines, &secret_needles, &mut redaction_summary);
     }
     let metrics_journal = metrics_journal.and_then(|lines| match lines {
         Value::Array(lines) => Some(lines),
         _ => None,
     });
 
-    let (sessions, session_redactions) = redact_sessions(input.sessions);
+    let devices = redact_devices(input.devices, &secret_needles, &mut redaction_summary);
+    let camera_connections = redact_camera_connections(
+        crate::device_watch::recent_camera_connections(),
+        &secret_needles,
+        &mut redaction_summary,
+    );
+    let last_audio_meter = input
+        .last_audio_meter
+        .map(|meter| redact_audio_meter(meter, &secret_needles, &mut redaction_summary));
+    let performance_check = input
+        .performance_check
+        .map(|check| redact_performance_check(check, &secret_needles, &mut redaction_summary));
+
+    let (sessions, session_redactions) =
+        redact_sessions_with_secrets(input.sessions, &secret_needles);
     redaction_summary.merge(session_redactions);
 
     Ok(SupportBundle {
@@ -402,48 +624,59 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
             run_mode: backend_run_mode(),
         },
         health,
-        devices: input.devices,
+        devices,
         displays,
-        camera_connections: crate::device_watch::recent_camera_connections(),
-        last_audio_meter: input.last_audio_meter,
+        camera_connections,
+        last_audio_meter,
         entitlements,
         recording,
         diagnostics,
         renderer_diagnostics,
         logs,
         sessions,
-        performance_check: input.performance_check,
+        performance_check,
         metrics_journal,
         windows_mf_probe,
         account,
         live_chat,
         machine,
+        export_sections: input.export_sections,
         redaction_summary,
     })
 }
 
-pub fn redact_value(value: &mut Value, summary: &mut SupportBundleRedactionSummary) {
-    redact_value_with_key(None, value, summary);
+#[cfg(test)]
+fn redact_value(value: &mut Value, summary: &mut SupportBundleRedactionSummary) {
+    redact_value_with_secrets(value, &[], summary);
+}
+
+fn redact_value_with_secrets(
+    value: &mut Value,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) {
+    redact_value_with_key(None, value, known_needles, summary);
 }
 
 fn redact_value_with_key(
     key: Option<&str>,
     value: &mut Value,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) {
     match value {
         Value::Object(map) => {
             for (child_key, child_value) in map.iter_mut() {
-                redact_value_with_key(Some(child_key), child_value, summary);
+                redact_value_with_key(Some(child_key), child_value, known_needles, summary);
             }
         }
         Value::Array(items) => {
             for item in items {
-                redact_value_with_key(key, item, summary);
+                redact_value_with_key(key, item, known_needles, summary);
             }
         }
         Value::String(text) => {
-            let redacted = redact_string(key, text, summary);
+            let redacted = redact_string(key, text, known_needles, summary);
             if let Some(redacted) = redacted {
                 *text = redacted;
             }
@@ -455,6 +688,7 @@ fn redact_value_with_key(
 fn redact_string(
     key: Option<&str>,
     text: &str,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) -> Option<String> {
     let key = key.unwrap_or_default();
@@ -472,14 +706,19 @@ fn redact_string(
         return Some(redact_to_basename(text));
     }
     if normalized_key.contains("url")
-        && let Some(redacted) = redact_url(text)
+        && let Some((redacted, had_url_creds, secret_count)) = redact_url_detailed(text)
     {
-        summary.url_credentials += 1;
-        return Some(redacted);
+        if had_url_creds {
+            summary.url_credentials += 1;
+        }
+        summary.secret_values += secret_count;
+        let final_url =
+            redact_inline_sensitive_text(&redacted, known_needles, summary).unwrap_or(redacted);
+        return Some(final_url);
     }
     // Both rules run: a raw error line can carry a credentialed URL and a
     // home path at once (plan 216 A5, rendererDiagnostics.recentUserErrors).
-    let inline = redact_inline_sensitive_text(text, summary);
+    let inline = redact_inline_sensitive_text(text, known_needles, summary);
     match redact_home_path(inline.as_deref().unwrap_or(text)) {
         Some(redacted) => {
             summary.home_paths += 1;
@@ -489,8 +728,99 @@ fn redact_string(
     }
 }
 
+fn redact_devices(
+    mut devices: DeviceList,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) -> DeviceList {
+    for device in &mut devices.devices {
+        device.name =
+            redact_message_with_secrets(std::mem::take(&mut device.name), known_needles, summary);
+        device.window_title = device
+            .window_title
+            .take()
+            .map(|value| redact_message_with_secrets(value, known_needles, summary));
+        device.detail = device
+            .detail
+            .take()
+            .map(|value| redact_message_with_secrets(value, known_needles, summary));
+    }
+    devices.warnings = devices
+        .warnings
+        .into_iter()
+        .map(|warning| redact_message_with_secrets(warning, known_needles, summary))
+        .collect();
+    devices
+}
+
+fn redact_camera_connections(
+    mut events: Vec<crate::device_watch::CameraConnectionEvent>,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) -> Vec<crate::device_watch::CameraConnectionEvent> {
+    for event in &mut events {
+        event.unique_id = redact_message_with_secrets(
+            std::mem::take(&mut event.unique_id),
+            known_needles,
+            summary,
+        );
+        event.alternate_unique_id = event
+            .alternate_unique_id
+            .take()
+            .map(|value| redact_message_with_secrets(value, known_needles, summary));
+        event.name =
+            redact_message_with_secrets(std::mem::take(&mut event.name), known_needles, summary);
+        event.device_type = redact_message_with_secrets(
+            std::mem::take(&mut event.device_type),
+            known_needles,
+            summary,
+        );
+    }
+    events
+}
+
+fn redact_audio_meter(
+    mut meter: AudioMeterSampleSnapshot,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) -> AudioMeterSampleSnapshot {
+    meter.microphone_id = meter
+        .microphone_id
+        .take()
+        .map(|value| redact_message_with_secrets(value, known_needles, summary));
+    meter.result.message = meter
+        .result
+        .message
+        .take()
+        .map(|value| redact_message_with_secrets(value, known_needles, summary));
+    meter
+}
+
+fn redact_performance_check(
+    check: crate::protocol::PerformanceCheckResult,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) -> crate::protocol::PerformanceCheckResult {
+    let Ok(mut value) = serde_json::to_value(&check) else {
+        return check;
+    };
+    redact_value_with_secrets(&mut value, known_needles, summary);
+    serde_json::from_value(value).unwrap_or(check)
+}
+
+#[cfg(test)]
 fn redact_sessions(
     sessions: Vec<SessionSummary>,
+) -> (
+    Vec<SupportBundleSessionSummary>,
+    SupportBundleRedactionSummary,
+) {
+    redact_sessions_with_secrets(sessions, &[])
+}
+
+fn redact_sessions_with_secrets(
+    sessions: Vec<SessionSummary>,
+    known_needles: &[String],
 ) -> (
     Vec<SupportBundleSessionSummary>,
     SupportBundleRedactionSummary,
@@ -499,6 +829,7 @@ fn redact_sessions(
     let sessions = sessions
         .into_iter()
         .map(|session| {
+            let title = redact_message_with_secrets(session.title, known_needles, &mut summary);
             let output_file = session.output_path.as_deref().map(|path| {
                 summary.media_paths += 1;
                 redact_to_basename(path)
@@ -528,7 +859,7 @@ fn redact_sessions(
                 .collect();
             SupportBundleSessionSummary {
                 id: session.id,
-                title: session.title,
+                title,
                 started_at: session.started_at,
                 ended_at: session.ended_at,
                 status: session.status,
@@ -540,17 +871,17 @@ fn redact_sessions(
                 duration_ms: session.duration_ms,
                 quality_status: session
                     .quality_status
-                    .map(|status| redact_quality_status(status, &mut summary)),
+                    .map(|status| redact_quality_status(status, known_needles, &mut summary)),
                 final_diagnostics: session.final_diagnostics,
                 health_events: session
                     .health_events
                     .into_iter()
-                    .map(|event| redact_health_event(event, &mut summary))
+                    .map(|event| redact_health_event(event, known_needles, &mut summary))
                     .collect(),
                 session_logs: session
                     .session_logs
                     .into_iter()
-                    .map(|entry| redact_session_log(entry, &mut summary))
+                    .map(|entry| redact_session_log(entry, known_needles, &mut summary))
                     .collect(),
                 ai_artifacts,
             }
@@ -561,6 +892,7 @@ fn redact_sessions(
 
 fn redact_quality_status(
     status: GateStatus,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) -> GateStatus {
     let mut redact_path = |path: String| {
@@ -582,32 +914,48 @@ fn redact_quality_status(
             reasons,
             needs_attention,
             sampled,
-        } => GateStatus::NotHundredPercent {
-            path: redact_path(path),
-            reasons,
-            needs_attention,
-            sampled,
-        },
-        GateStatus::Failed { path, reason } => GateStatus::Failed {
-            path: redact_path(path),
-            reason,
-        },
+        } => {
+            let path = redact_path(path);
+            let reasons = reasons
+                .into_iter()
+                .map(|reason| redact_message_with_secrets(reason, known_needles, summary))
+                .collect();
+            GateStatus::NotHundredPercent {
+                path,
+                reasons,
+                needs_attention,
+                sampled,
+            }
+        }
+        GateStatus::Failed { path, reason } => {
+            let path = redact_path(path);
+            let reason = redact_message_with_secrets(reason, known_needles, summary);
+            GateStatus::Failed { path, reason }
+        }
     }
 }
 
 fn redact_health_event(
     mut event: HealthEvent,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) -> HealthEvent {
-    event.message = redact_chat_quotes(&event.code, redact_message(event.message, summary));
+    event.message = redact_chat_quotes(
+        &event.code,
+        redact_message_with_secrets(event.message, known_needles, summary),
+    );
     event
 }
 
 fn redact_session_log(
     mut entry: SessionLogEntry,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) -> SessionLogEntry {
-    entry.message = redact_chat_quotes(&entry.code, redact_message(entry.message, summary));
+    entry.message = redact_chat_quotes(
+        &entry.code,
+        redact_message_with_secrets(entry.message, known_needles, summary),
+    );
     entry
 }
 
@@ -625,8 +973,12 @@ pub(crate) fn redact_chat_quotes(code: &str, message: String) -> String {
     }
 }
 
-fn redact_message(message: String, summary: &mut SupportBundleRedactionSummary) -> String {
-    redact_string(Some("message"), &message, summary).unwrap_or(message)
+fn redact_message_with_secrets(
+    message: String,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) -> String {
+    redact_string(Some("message"), &message, known_needles, summary).unwrap_or(message)
 }
 
 fn included_sections() -> Vec<String> {
@@ -646,6 +998,7 @@ fn included_sections() -> Vec<String> {
         "performanceCheck",
         "account",
         "liveChat",
+        "exportSections",
     ]
     .iter()
     .map(|section| (*section).to_string())
@@ -719,63 +1072,645 @@ fn basename(path: &str) -> Option<&str> {
         .find(|part| !part.trim().is_empty())
 }
 
-fn redact_url(text: &str) -> Option<String> {
+const MIN_KNOWN_SECRET_LEN: usize = 8;
+
+fn known_secret_needles(secrets: &[String]) -> Vec<String> {
+    let mut needles = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if candidate.len() >= MIN_KNOWN_SECRET_LEN && !needles.contains(&candidate) {
+            needles.push(candidate);
+        }
+    };
+    for secret in secrets {
+        if secret.len() < MIN_KNOWN_SECRET_LEN {
+            continue;
+        }
+        push_unique(secret.clone());
+        push_unique(percent_encode_secret(secret, true));
+        push_unique(percent_encode_secret(secret, false));
+        if secret.contains(' ') {
+            push_unique(form_encode_secret(secret, true));
+            push_unique(form_encode_secret(secret, false));
+        }
+        if let Ok(escaped) = serde_json::to_string(secret)
+            && escaped.len() >= 2
+        {
+            push_unique(escaped[1..escaped.len() - 1].to_string());
+        }
+    }
+    // Longest first so a shorter substring never leaves a partial tail behind.
+    needles.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    needles
+}
+
+fn percent_encode_secret(secret: &str, uppercase: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(secret.len());
+    for byte in secret.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else if uppercase {
+            let _ = write!(&mut out, "%{byte:02X}");
+        } else {
+            let _ = write!(&mut out, "%{byte:02x}");
+        }
+    }
+    out
+}
+
+fn form_encode_secret(secret: &str, uppercase: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(secret.len());
+    for byte in secret.bytes() {
+        if byte == b' ' {
+            out.push('+');
+        } else if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else if uppercase {
+            let _ = write!(&mut out, "%{byte:02X}");
+        } else {
+            let _ = write!(&mut out, "%{byte:02x}");
+        }
+    }
+    out
+}
+
+fn scrub_json_value_strings_and_keys(
+    value: &mut Value,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) {
+    match value {
+        Value::String(text) => {
+            if let Some(updated) = redact_inline_sensitive_text(text, known_needles, summary) {
+                *text = updated;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_json_value_strings_and_keys(item, known_needles, summary);
+            }
+        }
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (key, mut entry_value) in entries {
+                let scrubbed_key =
+                    redact_inline_sensitive_text(&key, known_needles, summary).unwrap_or(key);
+                scrub_json_value_strings_and_keys(&mut entry_value, known_needles, summary);
+                map.insert(scrubbed_key, entry_value);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Last pass over the finished JSON written to disk (plan 285 S1): runs all
+/// shape and known-secret rules on the parsed JSON string-by-string and
+/// key-by-key so shape rules can never break JSON syntax, re-serializes, and
+/// then runs a final raw-text sweep for known secrets only.
+fn scrub_finished_bundle_json(
+    json: &str,
+    known_secrets: &[String],
+) -> (String, SupportBundleRedactionSummary) {
+    let mut summary = SupportBundleRedactionSummary::default();
+    let needles = known_secret_needles(known_secrets);
+    let mut current = if let Ok(mut parsed) = serde_json::from_str::<Value>(json) {
+        scrub_json_value_strings_and_keys(&mut parsed, &needles, &mut summary);
+        serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| json.to_string())
+    } else {
+        json.to_string()
+    };
+
+    for needle in &needles {
+        // Only replace needles that are valid JSON string fragments so the raw
+        // sweep can never break JSON quotes or escapes.
+        if serde_json::from_str::<String>(&format!("\"{needle}\"")).is_err() {
+            continue;
+        }
+        let hits = current.matches(needle.as_str()).count();
+        if hits > 0 {
+            current = current.replace(needle.as_str(), SECRET_REDACTION);
+            summary.secret_values += hits as u32;
+        }
+    }
+
+    (current, summary)
+}
+
+fn redact_url_detailed(text: &str) -> Option<(String, bool, u32)> {
     let scheme_end = text.find("://")?;
+    let scheme = &text[..scheme_end];
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+')
+    {
+        return None;
+    }
     let after_scheme = scheme_end + 3;
     let tail = &text[after_scheme..];
-    let authority_end = tail.find('/').unwrap_or(tail.len());
+    // Only a stream address is done as a whole. After a hidden host the query
+    // can still hold a key.
+    if tail.is_empty() || tail.starts_with("<redacted:rtmp-url>") {
+        return None;
+    }
+    if (scheme.eq_ignore_ascii_case("rtmp") || scheme.eq_ignore_ascii_case("rtmps"))
+        && !text.contains('•')
+    {
+        return Some((format!("{scheme}://<redacted:rtmp-url>"), true, 0));
+    }
+    let authority_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
     let authority = &tail[..authority_end];
-    if authority.contains('@') {
+    let rest = &tail[authority_end..];
+    let mut had_url_creds = false;
+    let redacted_authority = if authority.contains('@') && !authority.starts_with("<redacted:") {
         let host = authority.rsplit('@').next().unwrap_or(authority);
-        return Some(format!(
-            "{}://<redacted:credentials>@{}{}",
-            &text[..scheme_end],
-            host,
-            &tail[authority_end..]
-        ));
+        had_url_creds = true;
+        format!("<redacted:credentials>@{host}")
+    } else {
+        authority.to_string()
+    };
+    let (redacted_rest, query_secrets) = redact_sensitive_url_query(rest);
+    if !had_url_creds && query_secrets == 0 {
+        return None;
     }
-    if (text.starts_with("rtmp://") || text.starts_with("rtmps://")) && !text.contains('•') {
-        return Some(format!("{}://<redacted:rtmp-url>", &text[..scheme_end]));
+    Some((
+        format!("{scheme}://{redacted_authority}{redacted_rest}"),
+        had_url_creds,
+        query_secrets,
+    ))
+}
+
+fn redact_sensitive_url_query(rest: &str) -> (String, u32) {
+    let Some(query_start) = rest.find('?') else {
+        return (rest.to_string(), 0);
+    };
+    let (prefix, after_q) = rest.split_at(query_start + 1);
+    let (query, fragment) = match after_q.find('#') {
+        Some(hash) => after_q.split_at(hash),
+        None => (after_q, ""),
+    };
+    let mut secrets = 0u32;
+    let mut rebuilt = String::with_capacity(query.len());
+    for (index, pair) in query.split('&').enumerate() {
+        if index > 0 {
+            rebuilt.push('&');
+        }
+        if let Some((name, value)) = pair.split_once('=')
+            && is_sensitive_query_param(name)
+            && !value.is_empty()
+            && value != SECRET_REDACTION
+        {
+            rebuilt.push_str(name);
+            rebuilt.push('=');
+            rebuilt.push_str(SECRET_REDACTION);
+            secrets += 1;
+        } else {
+            rebuilt.push_str(pair);
+        }
     }
-    None
+    if secrets == 0 {
+        return (rest.to_string(), 0);
+    }
+    (format!("{prefix}{rebuilt}{fragment}"), secrets)
+}
+
+fn is_sensitive_query_param(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "key"
+            | "api_key"
+            | "apikey"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "auth"
+            | "secret"
+            | "client_secret"
+    )
 }
 
 fn redact_inline_sensitive_text(
     text: &str,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) -> Option<String> {
-    let mut redacted = text.to_string();
+    let mut current = text.to_string();
     let mut changed = false;
-    for token in text.split_whitespace() {
-        let trimmed =
-            token.trim_matches(|ch: char| ch == '"' || ch == '\'' || ch == ',' || ch == ';');
-        if let Some(redacted_url) = redact_url(trimmed) {
-            redacted = redacted.replace(trimmed, &redacted_url);
-            summary.url_credentials += 1;
-            changed = true;
-            continue;
-        }
-        if looks_like_inline_secret(trimmed) {
-            redacted = redacted.replace(trimmed, SECRET_REDACTION);
-            summary.secret_values += 1;
+
+    for needle in known_needles {
+        let hits = current.matches(needle.as_str()).count();
+        if hits > 0 {
+            current = current.replace(needle.as_str(), SECRET_REDACTION);
+            summary.secret_values += hits as u32;
             changed = true;
         }
     }
-    changed.then_some(redacted)
+
+    if let Some(updated) = redact_gateway_hosts_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
+    if let Some(updated) = redact_urls_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
+    if let Some(updated) = redact_auth_headers_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
+    if let Some(updated) = redact_kv_secrets_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
+    if let Some(updated) = redact_prefixed_secrets_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
+
+    changed.then_some(current)
 }
 
-fn looks_like_inline_secret(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    token.starts_with("sk-")
-        || token.starts_with("ghp_")
-        || token.starts_with("xoxb-")
-        || lower.starts_with("access_token=")
-        || lower.starts_with("refresh_token=")
-        || lower.starts_with("token_secret=")
-        || lower.starts_with("chat_token=")
-        || lower.starts_with("api_key=")
-        || lower.starts_with("stream_key=")
-        || lower.starts_with("streamkey=")
+/// A person's own Neon AI Gateway, `<branch>-api.ai.<cell>.<region>.aws.neon.tech`
+/// in any case (plan 285). It names their account, and it may be of a key
+/// that was removed before the file was made, so it goes by its shape.
+fn redact_gateway_hosts_in_text(
+    text: &str,
+    summary: &mut SupportBundleRedactionSummary,
+) -> Option<String> {
+    let part_of_a_host = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut hits = 0u32;
+    while let Some(start) = rest.find(part_of_a_host) {
+        let (before, from) = rest.split_at(start);
+        let end = from.find(|ch| !part_of_a_host(ch)).unwrap_or(from.len());
+        let (word, after) = from.split_at(end);
+        out.push_str(before);
+        let host = word.trim_end_matches('.');
+        let lower = host.to_ascii_lowercase();
+        if lower.ends_with(".aws.neon.tech") && lower.contains("-api.ai.") {
+            out.push_str(SECRET_REDACTION);
+            out.push_str(&word[host.len()..]);
+            hits += 1;
+        } else {
+            out.push_str(word);
+        }
+        rest = after;
+    }
+    if hits == 0 {
+        return None;
+    }
+    out.push_str(rest);
+    summary.secret_values += hits;
+    Some(out)
+}
+
+fn redact_urls_in_text(text: &str, summary: &mut SupportBundleRedactionSummary) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    while let Some(rel) = text[cursor..].find("://") {
+        let sep = cursor + rel;
+        let scheme_start = text[cursor..sep]
+            .char_indices()
+            .rfind(|(_, ch)| !ch.is_ascii_alphanumeric() && *ch != '+')
+            .map(|(offset, ch)| cursor + offset + ch.len_utf8())
+            .unwrap_or(cursor);
+        let scheme = &text[scheme_start..sep];
+        if scheme.is_empty() || !scheme.as_bytes()[0].is_ascii_alphabetic() {
+            out.push_str(&text[cursor..sep + 3]);
+            cursor = sep + 3;
+            continue;
+        }
+        let mut end = sep + 3;
+        while end < text.len() {
+            if text[end..].starts_with("<redacted:")
+                && let Some(close) = text[end..].find('>')
+            {
+                end += close + 1;
+                continue;
+            }
+            let ch = text[end..].chars().next().unwrap();
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | ')' | ']' | '}' | '<' | '>' | '`' | '\\' | '”' | '’'
+                )
+            {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        while end > sep + 3 && matches!(text.as_bytes()[end - 1], b'.' | b',' | b';') {
+            end -= 1;
+        }
+        if end == sep + 3 {
+            out.push_str(&text[cursor..end]);
+            cursor = end;
+            continue;
+        }
+        let candidate = &text[scheme_start..end];
+        if let Some((redacted, had_url_creds, secret_count)) = redact_url_detailed(candidate) {
+            out.push_str(&text[cursor..scheme_start]);
+            out.push_str(&redacted);
+            if had_url_creds {
+                summary.url_credentials += 1;
+            }
+            summary.secret_values += secret_count;
+            changed = true;
+            cursor = end;
+        } else {
+            out.push_str(&text[cursor..end]);
+            cursor = end;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn is_header_value_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>' | '\\'
+        )
+}
+
+fn redact_auth_headers_in_text(
+    text: &str,
+    summary: &mut SupportBundleRedactionSummary,
+) -> Option<String> {
+    const HEADERS: &[&str] = &[
+        "authorization:",
+        "x-api-key:",
+        "x-goog-api-key:",
+        "xi-api-key:",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+
+    while cursor < text.len() {
+        let next_match = HEADERS
+            .iter()
+            .filter_map(|header| {
+                lower[cursor..]
+                    .find(header)
+                    .map(|pos| (cursor + pos, *header))
+            })
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, header)) = next_match else {
+            break;
+        };
+        if pos > 0 {
+            let prev = text[..pos].chars().next_back().unwrap();
+            if prev.is_ascii_alphanumeric() || prev == '_' || prev == '-' {
+                out.push_str(&text[cursor..pos + header.len()]);
+                cursor = pos + header.len();
+                continue;
+            }
+        }
+        let mut val_start = pos + header.len();
+        while val_start < text.len() && matches!(text.as_bytes()[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+        if header == "authorization:" {
+            let rest_lower = &lower[val_start..];
+            let scheme_len =
+                if rest_lower.starts_with("bearer ") || rest_lower.starts_with("bearer\t") {
+                    6
+                } else if rest_lower.starts_with("token ")
+                    || rest_lower.starts_with("token\t")
+                    || rest_lower.starts_with("basic ")
+                    || rest_lower.starts_with("basic\t")
+                {
+                    5
+                } else {
+                    out.push_str(&text[cursor..val_start]);
+                    cursor = val_start;
+                    continue;
+                };
+            val_start += scheme_len;
+            while val_start < text.len() && matches!(text.as_bytes()[val_start], b' ' | b'\t') {
+                val_start += 1;
+            }
+        }
+        if text[val_start..].starts_with(SECRET_REDACTION) {
+            let skip = val_start + SECRET_REDACTION.len();
+            out.push_str(&text[cursor..skip]);
+            cursor = skip;
+            continue;
+        }
+        let mut val_end = val_start;
+        while val_end < text.len() {
+            let ch = text[val_end..].chars().next().unwrap();
+            if is_header_value_delimiter(ch) {
+                break;
+            }
+            val_end += ch.len_utf8();
+        }
+        if val_end > val_start {
+            out.push_str(&text[cursor..val_start]);
+            out.push_str(SECRET_REDACTION);
+            summary.secret_values += 1;
+            changed = true;
+            cursor = val_end;
+        } else {
+            out.push_str(&text[cursor..val_start]);
+            cursor = val_start;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn redact_kv_secrets_in_text(
+    text: &str,
+    summary: &mut SupportBundleRedactionSummary,
+) -> Option<String> {
+    const KEYS: &[&str] = &[
+        "access_token=",
+        "refresh_token=",
+        "token_secret=",
+        "chat_token=",
+        "api_key=",
+        "apikey=",
+        "stream_key=",
+        "streamkey=",
+        "client_secret=",
+        "secret_key=",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+
+    while cursor < text.len() {
+        let next_match = KEYS
+            .iter()
+            .filter_map(|key| lower[cursor..].find(key).map(|pos| (cursor + pos, *key)))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, key)) = next_match else {
+            break;
+        };
+        if pos > 0 {
+            let prev = text[..pos].chars().next_back().unwrap();
+            if prev.is_ascii_alphanumeric() || prev == '_' {
+                out.push_str(&text[cursor..pos + key.len()]);
+                cursor = pos + key.len();
+                continue;
+            }
+        }
+        let val_start = pos + key.len();
+        let (quote, inner_start): (Option<&str>, usize) = if text[val_start..].starts_with("\\\"") {
+            (Some("\\\""), val_start + 2)
+        } else if text[val_start..].starts_with('"') {
+            (Some("\""), val_start + 1)
+        } else if text[val_start..].starts_with('\'') {
+            (Some("'"), val_start + 1)
+        } else {
+            (None, val_start)
+        };
+        if text[inner_start..].starts_with(SECRET_REDACTION) {
+            let mut skip = inner_start + SECRET_REDACTION.len();
+            if let Some(q) = quote
+                && text[skip..].starts_with(q)
+            {
+                skip += q.len();
+            }
+            out.push_str(&text[cursor..skip]);
+            cursor = skip;
+            continue;
+        }
+        let val_end = if let Some(q) = quote {
+            let mut scan = inner_start;
+            while scan < text.len() {
+                if text[scan..].starts_with(q) {
+                    break;
+                }
+                let ch = text[scan..].chars().next().unwrap();
+                if ch == '\n' || ch == '\r' {
+                    break;
+                }
+                if q == "\"" && ch == '\\' && scan + 1 < text.len() {
+                    let next = text[scan + 1..].chars().next().unwrap();
+                    scan += 1 + next.len_utf8();
+                    continue;
+                }
+                scan += ch.len_utf8();
+            }
+            scan
+        } else {
+            let mut scan = inner_start;
+            while scan < text.len() {
+                let ch = text[scan..].chars().next().unwrap();
+                if is_header_value_delimiter(ch) || ch == '&' {
+                    break;
+                }
+                scan += ch.len_utf8();
+            }
+            scan
+        };
+        if val_end > inner_start {
+            if quote.is_some() {
+                // Keep the key and quotes intact so JSON escaping stays valid.
+                out.push_str(&text[cursor..inner_start]);
+                out.push_str(SECRET_REDACTION);
+                summary.secret_values += 1;
+                changed = true;
+                cursor = val_end;
+            } else {
+                out.push_str(&text[cursor..pos]);
+                out.push_str(SECRET_REDACTION);
+                summary.secret_values += 1;
+                changed = true;
+                cursor = val_end;
+            }
+        } else {
+            out.push_str(&text[cursor..inner_start]);
+            cursor = inner_start;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn is_secret_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn redact_prefixed_secrets_in_text(
+    text: &str,
+    summary: &mut SupportBundleRedactionSummary,
+) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < bytes.len() {
+        if !is_secret_token_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_secret_token_byte(bytes[i]) {
+            i += 1;
+        }
+        let token = &text[start..i];
+        if looks_like_prefixed_secret(token) {
+            // Keep consuming dotted segments of the same key (e.g. `sk-FAKE.tail.part`)
+            // while leaving a trailing sentence period intact.
+            while i < bytes.len() && (is_secret_token_byte(bytes[i]) || bytes[i] == b'.') {
+                i += 1;
+            }
+            let mut end = i;
+            while end > start && bytes[end - 1] == b'.' {
+                end -= 1;
+            }
+            out.push_str(&text[cursor..start]);
+            out.push_str(SECRET_REDACTION);
+            summary.secret_values += 1;
+            changed = true;
+            cursor = end;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn looks_like_prefixed_secret(token: &str) -> bool {
+    (token.starts_with("sk-") && token.len() >= 7)
+        || (token.starts_with("sk_") && token.len() >= 12)
+        || (token.starts_with("vck_") && token.len() >= 8)
+        || (token.starts_with("vcst_") && token.len() >= 9)
+        || (token.starts_with("nt_live_") && token.len() >= 12)
+        || (token.starts_with("napi_") && token.len() >= 9)
+        || (token.starts_with("xai-") && token.len() >= 8)
+        || (token.starts_with("AIza") && token.len() >= 12)
+        || (token.starts_with("gsk_") && token.len() >= 8)
+        || (token.starts_with("ghp_") && token.len() >= 8)
+        || (token.starts_with("xoxb-") && token.len() >= 9)
 }
 
 fn redact_home_path(text: &str) -> Option<String> {
@@ -1083,12 +2018,12 @@ mod tests {
                 sampled_at: "2026-07-06T20:46:00Z".to_string(),
             }),
             entitlements: current_entitlements(),
-            recording: RecordingStatus {
+            recording: Some(RecordingStatus {
                 state: RecordingState::Idle,
                 stream_url: Some("rtmp://127.0.0.1/live/plain-key".to_string()),
                 ..idle_status()
-            },
-            diagnostics: idle_diagnostics(),
+            }),
+            diagnostics: Some(idle_diagnostics()),
             logs: vec![BackendLogEvent {
                 level: "warn".to_string(),
                 message: "token sk-test appeared".to_string(),
@@ -1097,12 +2032,14 @@ mod tests {
             sessions: vec![],
             performance_check: None,
             metrics_journal: None,
-            account: SupportBundleAccount::from_state(
+            account: Some(SupportBundleAccount::from_state(
                 &crate::account::signed_out_account(),
                 &SessionState::SignedOut,
-            ),
-            live_chat: SupportBundleLiveChat::default(),
+            )),
+            live_chat: Some(SupportBundleLiveChat::default()),
             machine: None,
+            export_sections: vec![],
+            known_secrets: Vec::new(),
         };
 
         let result = export_support_bundle(input).unwrap();
@@ -1420,18 +2357,20 @@ mod tests {
             displays: SupportBundleDisplays::default(),
             last_audio_meter: None,
             entitlements: current_entitlements(),
-            recording: idle_status(),
-            diagnostics: idle_diagnostics(),
+            recording: Some(idle_status()),
+            diagnostics: Some(idle_diagnostics()),
             logs: vec![],
             sessions: vec![],
             performance_check: None,
             metrics_journal: None,
-            account: SupportBundleAccount::from_state(
+            account: Some(SupportBundleAccount::from_state(
                 &crate::account::signed_out_account(),
                 &SessionState::SignedOut,
-            ),
-            live_chat: SupportBundleLiveChat::default(),
+            )),
+            live_chat: Some(SupportBundleLiveChat::default()),
             machine: None,
+            export_sections: vec![],
+            known_secrets: Vec::new(),
         }
     }
 
@@ -1484,7 +2423,7 @@ mod tests {
         ];
         for (account, session, expected) in cases {
             let mut input = minimal_input(None);
-            input.account = SupportBundleAccount::from_state(&account, &session);
+            input.account = Some(SupportBundleAccount::from_state(&account, &session));
             let bundle = build_support_bundle(input).unwrap();
             let mut expected = expected;
             // The redactor folds the home directory in a store error.
@@ -1592,7 +2531,7 @@ mod tests {
             updated_at: "2026-11-03T12:00:00Z".to_string(),
         };
         let mut input = minimal_input(None);
-        input.live_chat = SupportBundleLiveChat::from_snapshot(&snapshot);
+        input.live_chat = Some(SupportBundleLiveChat::from_snapshot(&snapshot));
 
         let bundle = build_support_bundle(input).unwrap();
 
@@ -1614,5 +2553,595 @@ mod tests {
         assert!(between.get("sessionId").is_none());
         assert_eq!(between["providers"], json!([]));
         assert!(included_sections().contains(&"liveChat".to_string()));
+    }
+
+    #[test]
+    fn support_bundle_says_how_long_each_part_took_and_marks_the_missing_ones() {
+        let mut input = minimal_input(None);
+        input.diagnostics = None;
+        input.account = None;
+        input.export_sections = vec![
+            ExportSection {
+                name: "diagnostics",
+                duration_ms: 2001,
+                outcome: ExportSectionOutcome::TimedOut,
+            },
+            ExportSection {
+                name: "account",
+                duration_ms: 3,
+                outcome: ExportSectionOutcome::NotRead,
+            },
+            ExportSection {
+                name: "recording",
+                duration_ms: 0,
+                outcome: ExportSectionOutcome::Done,
+            },
+        ];
+        assert_eq!(
+            export_sections_summary(&input.export_sections),
+            "diagnostics 2001 ms (timed out), account 3 ms (not read), recording 0 ms"
+        );
+
+        let bundle = serde_json::to_value(build_support_bundle(input).unwrap()).unwrap();
+
+        assert_eq!(
+            bundle["exportSections"],
+            json!([
+                { "name": "diagnostics", "durationMs": 2001, "outcome": "timed-out" },
+                { "name": "account", "durationMs": 3, "outcome": "not-read" },
+                { "name": "recording", "durationMs": 0, "outcome": "done" },
+            ])
+        );
+        assert_eq!(bundle["diagnostics"], json!({ "notRead": true }));
+        assert_eq!(bundle["account"], json!({ "notRead": true }));
+        assert_eq!(bundle["recording"]["state"], json!("idle"));
+        assert!(included_sections().contains(&"exportSections".to_string()));
+    }
+
+    /// Far longer than any answer below takes, so only a hang reaches it.
+    const LONG: Duration = Duration::from_secs(60);
+    const SHORT: Duration = Duration::from_millis(20);
+
+    #[tokio::test]
+    async fn a_support_bundle_section_that_blocks_its_thread_holds_nothing_else() {
+        let sections = ExportSections::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = tokio::sync::oneshot::channel::<()>();
+        let (stuck, other) = tokio::join!(
+            sections.read("devices", SHORT, async move {
+                let _ = held.recv();
+                let _ = ended.send(());
+                Some(1)
+            }),
+            sections.read("recording", LONG, async { Some(2) }),
+        );
+        assert_eq!((stuck, other), (None, Some(2)));
+        let sections = sections.finish();
+        let outcome = |name| {
+            let section = sections.iter().find(|section| section.name == name);
+            section.unwrap().outcome
+        };
+        assert_eq!(outcome("devices"), ExportSectionOutcome::TimedOut);
+        assert_eq!(outcome("recording"), ExportSectionOutcome::Done);
+        drop(release);
+        tokio::time::timeout(LONG, end).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_support_bundle_section_that_waits_is_dropped_at_its_limit() {
+        let sections = ExportSections::default();
+        let (kept, dropped) = tokio::sync::oneshot::channel::<()>();
+        let answer = sections.read("health.ffmpeg", SHORT, async move {
+            let _kept = kept;
+            std::future::pending::<Option<()>>().await
+        });
+        assert_eq!(answer.await, None);
+        let gone = tokio::time::timeout(LONG, dropped).await.unwrap();
+        assert!(gone.is_err(), "dropped, never sent");
+        assert_eq!(sections.finish()[0].outcome, ExportSectionOutcome::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_support_bundle_section_that_panics_is_not_read_and_not_timed_out() {
+        let sections = ExportSections::default();
+        let answer = sections.read("machine", LONG, async {
+            if true {
+                panic!("the read broke");
+            }
+            Some(())
+        });
+        assert_eq!(answer.await, None);
+        assert_eq!(sections.finish()[0].outcome, ExportSectionOutcome::NotRead);
+    }
+
+    #[test]
+    fn a_support_bundle_names_no_unread_part_as_included() {
+        let directory = crate::test_temp_dir::TestTempDir::new("bundle-included");
+        let mut input = minimal_input(None);
+        input.output_directory = Some(directory.to_path_buf());
+        let part = |name, outcome| ExportSection {
+            name,
+            duration_ms: 1,
+            outcome,
+        };
+        input.export_sections = vec![
+            part("sessions", ExportSectionOutcome::TimedOut),
+            part("lastAudioMeter", ExportSectionOutcome::NotRead),
+            part("displays.captured", ExportSectionOutcome::TimedOut),
+            part("devices", ExportSectionOutcome::Done),
+        ];
+        let included = export_support_bundle(input).unwrap().included_sections;
+        let has = |name: &str| included.iter().any(|section| section == name);
+        assert!(!has("sessions") && !has("lastAudioMeter"));
+        assert!(has("devices") && has("displays") && has("exportSections"));
+    }
+
+    #[test]
+    fn a_support_bundle_file_is_whole_or_not_there() {
+        let directory = crate::test_temp_dir::TestTempDir::new("bundle-whole");
+        let files = || std::fs::read_dir(&*directory).unwrap().count();
+        let path = directory.join("videorc-support-bundle-1.json");
+        write_whole(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        assert_eq!(files(), 1);
+        // The last step fails: no bundle, and nothing staged stays behind.
+        let taken = directory.join("videorc-support-bundle-2.json");
+        std::fs::create_dir(&taken).unwrap();
+        assert!(write_whole(&taken, b"{}").is_err());
+        assert_eq!(files(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_support_bundle_write_that_hangs_is_an_error_at_its_limit() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = tokio::sync::oneshot::channel::<()>();
+        let error = write_within(SHORT, move || {
+            let _ = held.recv();
+            let _ = ended.send(());
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("was not written within"));
+        drop(release);
+        tokio::time::timeout(LONG, end).await.unwrap().unwrap();
+        assert_eq!(write_within(LONG, || Ok(3)).await.unwrap(), 3);
+    }
+
+    fn invented_key(prefix: &str, tag: &str) -> String {
+        format!("{prefix}invented_fixture_{tag}")
+    }
+
+    /// Plan 285 S1: keys from every company in the plan are redacted even when
+    /// embedded inside JSON quotes, parentheses, URLs, or headers.
+    #[test]
+    fn support_bundle_redacts_plan_285_provider_key_shapes_in_quotes_and_urls() {
+        let keys = [
+            invented_key("vck_", "vercel_a"),
+            invented_key("vcst_", "vercel_b"),
+            invented_key("nt_live_", "neon_a"),
+            invented_key("napi_", "neon_b"),
+            invented_key("xai-", "xai_a"),
+            invented_key("AIza", "gemini_a"),
+            invented_key("gsk_", "groq_a"),
+            invented_key("sk-ant-", "anthropic_a"),
+            invented_key("sk-or-v1-", "openrouter_a"),
+            invented_key("sk-proj-", "openai_a"),
+            invented_key("sk_", "elevenlabs_a"),
+        ];
+        let header_only = invented_key("", "deepgram_header_only_01");
+        let query_only = invented_key("", "gemini_query_only_01");
+
+        let mut input = minimal_input(None);
+        input.logs = vec![
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    r#"upstream body {{"key":"{}","alt":"{}"}}"#,
+                    keys[0], keys[4]
+                ),
+                timestamp: "2026-12-28T10:00:00Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    "subprotocol ai-gateway-auth.{} neon={} napi={} groq={} ant={} or={} oai={} el={}",
+                    keys[1], keys[2], keys[3], keys[6], keys[7], keys[8], keys[9], keys[10]
+                ),
+                timestamp: "2026-12-28T10:00:01Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    "GET https://example.test/v1beta/models?key={}&alt=json and https://example.test/v1?api_key={}",
+                    keys[5], query_only
+                ),
+                timestamp: "2026-12-28T10:00:02Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!("Authorization: Token {header_only}"),
+                timestamp: "2026-12-28T10:00:03Z".to_string(),
+            },
+        ];
+
+        let directory =
+            std::env::temp_dir().join(format!("videorc-s1-shapes-test-{}", uuid::Uuid::new_v4()));
+        input.output_directory = Some(directory.clone());
+        let result = export_support_bundle(input).unwrap();
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+
+        for key in &keys {
+            assert!(!text.contains(key), "key leaked into bundle: {key}");
+        }
+        assert!(
+            !text.contains(&header_only),
+            "Authorization header token leaked"
+        );
+        assert!(!text.contains(&query_only), "URL query secret leaked");
+    }
+
+    /// Plan 285 S1: session titles and device fields are included in the
+    /// redaction pass, never skipped.
+    #[test]
+    fn support_bundle_redacts_keys_in_session_titles_and_devices() {
+        let title_key = invented_key("xai-", "title_01");
+        let device_key = invented_key("vck_", "device_01");
+        let mut input = minimal_input(None);
+        input.devices.devices = vec![crate::protocol::Device {
+            app: None,
+            window_title: Some(format!("Browser — {device_key}")),
+            display_uuid: None,
+            alternate_id: None,
+            id: "window:test:1".to_string(),
+            name: format!("Browser ({device_key})"),
+            kind: crate::protocol::DeviceKind::Window,
+            status: crate::protocol::DeviceStatus::Available,
+            detail: Some(format!(r#"{{"token":"{device_key}"}}"#)),
+            width: None,
+            height: None,
+            builtin: None,
+            only_known_display: None,
+        }];
+        input.sessions = vec![SessionSummary {
+            file_size_bytes: None,
+            scene_label: None,
+            id: "session-s1".to_string(),
+            title: format!("Stream {title_key}"),
+            started_at: "2026-12-28T10:00:00Z".to_string(),
+            ended_at: None,
+            status: "complete".to_string(),
+            mode: "recording".to_string(),
+            output_path: None,
+            mp4_path: None,
+            stream_preset: None,
+            container: None,
+            duration_ms: None,
+            quality_status: None,
+            final_diagnostics: None,
+            layout: crate::protocol::default_layout_settings(),
+            sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
+                screen_id: None,
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: true,
+            },
+            health_events: vec![],
+            session_logs: vec![],
+            ai_artifacts: vec![],
+            comment_count: 0,
+            derived_from_session_id: None,
+            source_title: None,
+            processing_kind: None,
+            clean_cut_of_session_id: None,
+            clean_cut_mode: None,
+            finalization_state: None,
+            finalization_error: None,
+        }];
+
+        let bundle = build_support_bundle(input).unwrap();
+        let text = serde_json::to_string(&bundle).unwrap();
+        assert!(!text.contains(&title_key), "session title leaked key");
+        assert!(!text.contains(&device_key), "device field leaked key");
+    }
+
+    /// Plan 285 S1: shapeless keys (no recognizable prefix) are scrubbed by
+    /// exact value, plain, JSON-escaped, and URL-encoded, across every section
+    /// and the finished JSON file; values shorter than 8 bytes and ordinary
+    /// text remain intact.
+    #[test]
+    fn support_bundle_redacts_shapeless_known_secrets_plain_url_and_json_escaped() {
+        let shapeless = invented_key("", "no+prefix/value=01");
+        let with_quote = format!(r#"quoted"part\{}"#, invented_key("", "esc01"));
+        let url_upper = percent_encode_secret(&shapeless, true);
+        let url_lower = percent_encode_secret(&shapeless, false);
+        assert_ne!(shapeless, url_upper);
+        assert_ne!(url_upper, url_lower);
+
+        let mut input = minimal_input(None);
+        input.known_secrets = vec!["short7!".to_string(), shapeless.clone(), with_quote.clone()];
+        input.logs = vec![
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    r#"plain="{shapeless}" upper={url_upper} lower={url_lower} quoted={with_quote}"#
+                ),
+                timestamp: "2026-12-28T10:00:00Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "info".to_string(),
+                message: "ordinary short7! token status sk_id ok".to_string(),
+                timestamp: "2026-12-28T10:00:01Z".to_string(),
+            },
+        ];
+        input.last_audio_meter = Some(AudioMeterSampleSnapshot {
+            microphone_id: Some(format!("mic:{shapeless}")),
+            result: crate::protocol::AudioMeterResult {
+                status: crate::protocol::AudioMeterStatus::NoFrames,
+                level: None,
+                peak_db: None,
+                mean_db: None,
+                message: Some(format!("echoed {url_upper}")),
+            },
+            sampled_at: "2026-12-28T10:00:02Z".to_string(),
+        });
+
+        let directory = std::env::temp_dir().join(format!(
+            "videorc-s1-shapeless-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        input.output_directory = Some(directory.clone());
+        let result = export_support_bundle(input).unwrap();
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+
+        assert!(!text.contains(&shapeless), "raw shapeless key leaked");
+        assert!(!text.contains(&url_upper), "URL-encoded (upper) key leaked");
+        assert!(!text.contains(&url_lower), "URL-encoded (lower) key leaked");
+        assert!(
+            !text.contains("invented_fixture_esc01"),
+            "JSON-escaped key leaked"
+        );
+        assert!(
+            text.contains("ordinary short7! token status sk_id ok"),
+            "short (<8) values and ordinary text must stay intact"
+        );
+        assert!(result.redaction_summary.secret_values >= 6);
+
+        // Final-pass defense in depth: even a secret placed inside a JSON key
+        // name or escaped inside raw JSON is scrubbed from the finished file.
+        let json_escaped_quote = serde_json::to_string(&with_quote).unwrap();
+        let json_escaped_inner = &json_escaped_quote[1..json_escaped_quote.len() - 1];
+        let synthetic_json = format!(
+            r#"{{"{shapeless}":"ok","nested":"{url_upper}","esc":"{json_escaped_inner}"}}"#
+        );
+        let (scrubbed, summary) =
+            scrub_finished_bundle_json(&synthetic_json, &[shapeless.clone(), with_quote.clone()]);
+        assert!(!scrubbed.contains(&shapeless));
+        assert!(!scrubbed.contains(&url_upper));
+        assert!(!scrubbed.contains("invented_fixture_esc01"));
+        assert_eq!(summary.secret_values, 3);
+    }
+
+    #[test]
+    fn only_a_persons_own_gateway_is_hidden_by_its_shape() {
+        for (text, wanted) in [
+            (
+                "a br-x-1-api.ai.c-2.us-east-1.aws.neon.tech/v1, ü",
+                Some("a <redacted:secret>/v1, ü"),
+            ),
+            ("https://console.neon.tech and neon.com/docs", None),
+            ("ep-cool-1.c-2.us-east-1.aws.neon.tech", None),
+            ("my-api.ai.example.com", None),
+            ("…ライブ…", None),
+            ("", None),
+        ] {
+            let mut summary = SupportBundleRedactionSummary::default();
+            let redacted = redact_gateway_hosts_in_text(text, &mut summary);
+            assert_eq!(redacted.as_deref(), wanted, "{text}");
+            assert_eq!(summary.secret_values, u32::from(wanted.is_some()));
+        }
+    }
+
+    /// Plan 285: a person's own AI key and gateway address, as the key ring
+    /// hands them over, are in no spelling in the finished file. Invented keys.
+    #[test]
+    fn a_saved_ai_key_is_never_in_the_finished_file() {
+        const DEEPGRAM: &str = "Quiet7River9Lamp3Zebra5";
+        const NEON: &str = "nt_live_invented0123456789";
+        const HOST: &str = "br-test-moon-123-api.ai.c-2.us-east-1.aws.neon.tech";
+        const REMOVED: &str = "RemovedKey987654321";
+        let ring = crate::ai_keys::AiKeyRing::sidekick_on_neon_for_tests(false, None);
+        for (provider, key, address) in [
+            ("deepgram", DEEPGRAM, None),
+            ("neon-gateway", NEON, Some(format!("https://{HOST}"))),
+        ] {
+            ring.set(serde_json::json!({
+                "provider": provider, "key": key, "address": address, "kept": "session"
+            }))
+            .unwrap();
+        }
+        let finished = |known_secrets: Vec<String>| {
+            let mut input = minimal_input(None);
+            input.known_secrets = known_secrets;
+            input.logs = [
+                format!("a slip: {DEEPGRAM}, {NEON} at {HOST}"),
+                format!("asked https://{HOST}/v1/models?key={DEEPGRAM}"),
+                format!(r#"body {{"key":"{NEON}","note":"{DEEPGRAM}"}}"#),
+                // Removed or never saved: the ring can't name this one.
+                format!("then https://{HOST}/v1/models?key={REMOVED}&page=2"),
+                format!(
+                    "and HTTPS://{}/v1/models?token={REMOVED}.",
+                    HOST.to_uppercase()
+                ),
+                "typed Br-Test-Moon-123-Api.ai.c-2.us-east-1.aws.neon.tech.".to_string(),
+                "an ordinary line stays".to_string(),
+            ]
+            .into_iter()
+            .map(|message| BackendLogEvent {
+                level: "warn".to_string(),
+                message,
+                timestamp: "2026-12-29T10:00:00Z".to_string(),
+            })
+            .collect();
+            input.renderer_diagnostics = Some(serde_json::json!({
+                "typed": DEEPGRAM, "address": HOST, (DEEPGRAM): "as a name"
+            }));
+            let directory = std::env::temp_dir()
+                .join(format!("videorc-285-ai-keys-test-{}", uuid::Uuid::new_v4()));
+            input.output_directory = Some(directory.clone());
+            let result = export_support_bundle(input).unwrap();
+            let text = std::fs::read_to_string(&result.path).unwrap();
+            let _ = std::fs::remove_dir_all(directory);
+            text
+        };
+        assert!(
+            finished(Vec::new()).contains(DEEPGRAM),
+            "no rule by shape knows this key, so the ring has to name it"
+        );
+        let text = finished(ring.known_secrets());
+        for never in [DEEPGRAM, NEON, HOST, REMOVED] {
+            let spelled = [never.to_string(), never.to_uppercase()];
+            for never in spelled {
+                assert!(!text.contains(&never), "{never} is in the support file");
+            }
+        }
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("aws.neon.tech") && !lower.contains("test-moon"));
+        assert!(text.contains("an ordinary line stays") && text.contains("&page=2"));
+        // The address is hidden without any key saved, and nothing beside it.
+        let alone = finished(Vec::new()).to_ascii_lowercase();
+        assert!(!alone.contains("test-moon"));
+    }
+
+    #[test]
+    fn support_bundle_handles_multibyte_utf8_characters_before_urls() {
+        let cases = [
+            "“https://example.test/a”",
+            "ライブhttps://example.test/a",
+            "Titel—https://example.test",
+            "…http://x.test",
+        ];
+        let mut input = minimal_input(None);
+        input.logs = cases
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| BackendLogEvent {
+                level: "info".to_string(),
+                message: (*line).to_string(),
+                timestamp: format!("2026-12-28T10:00:0{idx}Z"),
+            })
+            .collect();
+        let directory =
+            std::env::temp_dir().join(format!("videorc-s1-utf8-url-test-{}", uuid::Uuid::new_v4()));
+        input.output_directory = Some(directory.clone());
+        let result = export_support_bundle(input).unwrap();
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(parsed.is_object());
+        for line in cases {
+            assert!(
+                text.contains(line),
+                "expected ordinary line to stay: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn support_bundle_keeps_all_previous_redactions_for_quoted_kv_urls_and_dotted_keys() {
+        let known_query = invented_key("", "knownquery01");
+        let lines = [
+            r#"stream_key="live_FAKE_123""#,
+            "api_key='FAKEshapeless1'",
+            r#"stream_key=\"live_FAKE_esc\""#,
+            "rtsp://cam:FAKEpass1@10.0.0.2/live",
+            "srt://user:FAKEpass2@10.0.0.2:9000",
+            "https://u:FAKE;pass3@h.test/",
+            "rtmp://h.test/app/FAKE,key",
+            "sk-FAKE.tail.part",
+            "Authorization: Basic RkFLRUJBU0lD",
+            "locale sk-SK, sk-SK.utf8, task-12345, Bearer of news",
+            "GET https://example.test/watch?v=abc&t=10 200",
+            "relay stream_key=",
+            r#"relay stream_key=""#,
+            "api_key='",
+            r#"x api_key="FAKEunclosed1"#,
+            "api_key='FAKEunclosed2",
+            r#"stream_key="""#,
+            r#"err: {"m":"api_key="}"#,
+            "api_key='' next",
+            r"C:\api_key=\",
+        ];
+        let mut input = minimal_input(None);
+        input.known_secrets = vec![known_query.clone()];
+        input.logs = lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| BackendLogEvent {
+                level: "warn".to_string(),
+                message: (*line).to_string(),
+                timestamp: format!("2026-12-28T10:01:{idx:02}Z"),
+            })
+            .collect();
+        input.logs.push(BackendLogEvent {
+            level: "warn".to_string(),
+            message: format!("https://h.test/?key={known_query}&token=OTHERfake99"),
+            timestamp: "2026-12-28T10:01:59Z".to_string(),
+        });
+
+        let directory =
+            std::env::temp_dir().join(format!("videorc-s1-compat-test-{}", uuid::Uuid::new_v4()));
+        input.output_directory = Some(directory.clone());
+        let result = export_support_bundle(input).unwrap();
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+
+        // Exported file must remain valid JSON after the final pass.
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(parsed.is_object());
+
+        for forbidden in [
+            "live_FAKE_123",
+            "FAKEshapeless1",
+            "live_FAKE_esc",
+            "FAKEpass1",
+            "FAKEpass2",
+            "FAKE;pass3",
+            "FAKE,key",
+            "sk-FAKE",
+            ".tail.part",
+            "RkFLRUJBU0lD",
+            known_query.as_str(),
+            "OTHERfake99",
+            "FAKEunclosed1",
+            "FAKEunclosed2",
+        ] {
+            assert!(!text.contains(forbidden), "bundle leaked {forbidden:?}");
+        }
+
+        // Trailing key= / quote cases must survive as valid JSON strings.
+        let messages: Vec<&str> = parsed["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["message"].as_str())
+            .collect();
+        assert!(messages.contains(&"relay stream_key="));
+        assert!(messages.contains(&r#"relay stream_key=""#));
+        assert!(messages.contains(&"api_key='"));
+
+        // Ordinary text stays intact.
+        assert!(text.contains("locale sk-SK, sk-SK.utf8, task-12345, Bearer of news"));
+        assert!(text.contains("GET https://example.test/watch?v=abc&t=10 200"));
+        // Redacted URLs keep host / scheme structure.
+        assert!(text.contains("rtsp://<redacted:credentials>@10.0.0.2/live"));
+        assert!(text.contains("srt://<redacted:credentials>@10.0.0.2:9000"));
+        assert!(text.contains("https://<redacted:credentials>@h.test/"));
+        assert!(text.contains("rtmp://<redacted:rtmp-url>"));
     }
 }

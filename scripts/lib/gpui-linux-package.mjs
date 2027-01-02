@@ -91,7 +91,7 @@ export function packageCopies({ root, binaries, bridge, ffmpeg, onnxruntime }) {
     {
       from: path.join(desktop, 'src/renderer/src/assets/backgrounds'),
       to: 'resources/background-assets/bundled',
-      files: ['*.webp'],
+      files: ['*.webp', 'room-*.json', 'room-*.mp4'],
       required: true
     },
     {

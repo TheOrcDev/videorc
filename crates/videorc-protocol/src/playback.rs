@@ -105,8 +105,15 @@ pub struct PlaybackStatus {
     pub surface: PlaybackSurface,
     /// Frames published to the ring since the open.
     pub frames_published: u64,
-    /// Audio frames (48 kHz stereo) handed to the output since the open.
+    /// Audio frames (48 kHz stereo) of the recording handed to the output
+    /// since the open, muted ones included. Silence played because the sound
+    /// was not there in time is not counted.
     pub audio_frames_played: u64,
+    /// Audio frames left out since the open to catch up with the picture,
+    /// after silence was played in their place. Played plus skipped is how far
+    /// the sound has come.
+    #[serde(default)]
+    pub audio_frames_skipped: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<PlaybackRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +137,7 @@ impl PlaybackStatus {
             surface: PlaybackSurface::None,
             frames_published: 0,
             audio_frames_played: 0,
+            audio_frames_skipped: 0,
             refusal: None,
             message: None,
             updated_at,
@@ -211,14 +219,18 @@ mod tests {
 
     #[test]
     fn a_closed_status_omits_its_options_and_names_its_state() {
-        let json = serde_json::to_value(PlaybackStatus::closed("t".into())).unwrap();
+        let mut json = serde_json::to_value(PlaybackStatus::closed("t".into())).unwrap();
         assert_eq!(json["state"], "closed");
         assert_eq!(json["surface"], "none");
         assert!(json.get("playbackId").is_none());
         assert!(json.get("refusal").is_none());
         assert!(json.get("message").is_none());
+        assert_eq!(json["audioFramesSkipped"], 0);
+        // An older backend does not send it.
+        json.as_object_mut().unwrap().remove("audioFramesSkipped");
         let back: PlaybackStatus = serde_json::from_value(json).unwrap();
         assert_eq!(back.state, PlaybackState::Closed);
+        assert_eq!(back.audio_frames_skipped, 0);
     }
 
     #[test]

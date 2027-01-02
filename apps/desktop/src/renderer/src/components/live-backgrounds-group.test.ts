@@ -123,8 +123,9 @@ describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
       'pixel-valley',
       'rainy-window',
       'canyon',
-      'cloudbank',
-      'frost'
+      'frost',
+      'sea-villa',
+      'robot-room'
     ])
     const thumbnail = (id: string): string =>
       liveTile(id).querySelector('img')?.getAttribute('src') ?? ''

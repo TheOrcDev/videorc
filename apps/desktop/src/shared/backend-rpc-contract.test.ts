@@ -898,6 +898,11 @@ describe('backend RPC contract', () => {
     expect(validateBackendRpcResult('sessions.list', { items: [endedEarly] })).toEqual({
       items: [endedEarly]
     })
+    // Sound lost because the computer was too busy (W424).
+    const soundMissing = { ...item, soundMissingMs: 3200 }
+    expect(validateBackendRpcResult('sessions.list', { items: [soundMissing] })).toEqual({
+      items: [soundMissing]
+    })
     const finalized = {
       sessionId: 'session-1',
       state: 'finalized',
@@ -4297,6 +4302,18 @@ describe('performance check non-recorded reason', () => {
         lastRunNotRecorded: 'unknown'
       })
     ).toThrow()
+  })
+
+  it('accepts an owed check and rejects unknown words for it', () => {
+    const completed = (owed: string): unknown =>
+      validateBackendEventPayload('performance.check.completed', {
+        running: false,
+        stale: false,
+        owed
+      })
+    expect(() => completed('now')).not.toThrow()
+    expect(() => completed('later')).not.toThrow()
+    expect(() => completed('soon')).toThrow()
   })
 })
 

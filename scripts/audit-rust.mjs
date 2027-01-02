@@ -88,6 +88,44 @@ export const acceptedVulnerabilities = [
     via: 'zbus 5 (ashpd 0.13, oo7 0.6, accesskit_unix 0.22, atspi 0.29) and zbus 6.5 (notify-rust 4.19)',
     reviewed: '2026-12-27',
     until: '2027-01-31'
+  },
+  // Same-user local session-bus DoS on Linux only (memory amplification, bus
+  // disconnect on invalid messages, or Structure conversion panic); zero
+  // macOS or Windows impact and no confidentiality or integrity impact.
+  // Patched in zbus 5.19.2 and 6.10.0 (published 2026-12-29, still soaking
+  // before the Cargo.lock bump in PR #3590). Remove once updated.
+  {
+    id: 'RUSTSEC-2026-0740',
+    crate: 'zbus',
+    via: 'zbus 5 (ashpd 0.13, oo7 0.6, accesskit_unix 0.22, atspi 0.29) and zbus 6.5 (notify-rust 4.19)',
+    reviewed: '2026-12-30',
+    until: '2027-01-31'
+  },
+  // Same-user local session-bus DoS on Linux only (Value signature memory
+  // amplification or Structure conversion panic); zero macOS or Windows impact
+  // and no confidentiality or integrity impact. Patched in zvariant 5.15.2
+  // (published 2026-12-29, still soaking before the Cargo.lock bump in
+  // PR #3590). Remove once updated.
+  {
+    id: 'RUSTSEC-2026-0741',
+    crate: 'zvariant',
+    via: 'zvariant 5.15.0 (zbus 5, oo7 0.6, atspi-common 0.13, accesskit_atspi_common 0.19)',
+    reviewed: '2026-12-30',
+    until: '2027-01-31'
+  },
+  // Another program of the same user on a Linux desktop could make a D-Bus
+  // service of our app hang until it is restarted, if that service adds,
+  // removes or looks up objects while it answers a call. Read in the code:
+  // ours (hide_window.rs) and the accessibility one (accesskit_unix) don't.
+  // Nothing can be read, changed or run, and zbus is built into the Linux app
+  // only. Fixed in zbus 5.19.3 and 6.12.0 (published 2026-12-31). PR #3590
+  // moves to them and removes this.
+  {
+    id: 'RUSTSEC-2026-0752',
+    crate: 'zbus',
+    via: 'zbus 5 (ashpd 0.13, oo7 0.6, accesskit_unix 0.22, atspi 0.29) and zbus 6.5 (notify-rust 4.19)',
+    reviewed: '2027-01-01',
+    until: '2027-01-31'
   }
 ]
 

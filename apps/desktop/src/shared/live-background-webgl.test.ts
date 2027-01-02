@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 
 import { describe, expect, it } from 'vitest'
 
-import { LIVE_BACKGROUND_IDS } from './live-background-ids'
+import { LIVE_BACKGROUND_IDS, LIVE_BACKGROUND_ROOMS } from './live-background-ids'
 
 // The runner is a plain script the preview surface inlines; evaluate it the
 // same way, against a stand-in global.
@@ -301,7 +301,10 @@ describe('live background WebGL runner (plan 190)', () => {
 
 describe('live background WebGL runner (plan 194 S5)', () => {
   it('runs every background', () => {
-    expect(render.backgrounds.map((entry) => entry.id)).toEqual(LIVE_BACKGROUND_IDS)
+    // A room is a still and films, not a shader alone: its poster shows here.
+    const drawn = LIVE_BACKGROUND_IDS.filter((id) => !LIVE_BACKGROUND_ROOMS.includes(id))
+    expect(render.backgrounds.map((entry) => entry.id)).toEqual(drawn)
+    for (const id of LIVE_BACKGROUND_ROOMS) expect(runner.runnable(id), id).toBe(false)
     for (const entry of render.backgrounds) {
       expect(runner.runnable(entry.id), entry.id).toBe(true)
     }
@@ -553,12 +556,8 @@ function drawsOf(calls: Call[], constants: Record<string, number>) {
 describe('live backgrounds that keep pictures', () => {
   const withPlan = render.backgrounds.filter((candidate) => candidate.plan)
 
-  it('has Canyon, Cloudbank and Frost', () => {
-    expect(withPlan.map((candidate) => candidate.id)).toStrictEqual([
-      'canyon',
-      'cloudbank',
-      'frost'
-    ])
+  it('has Canyon and Frost', () => {
+    expect(withPlan.map((candidate) => candidate.id)).toStrictEqual(['canyon', 'frost'])
   })
 
   for (const { id, plan } of withPlan) {

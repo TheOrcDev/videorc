@@ -455,8 +455,9 @@ mod tests {
             "pixel-valley",
             "rainy-window",
             "canyon",
-            "cloudbank",
             "frost",
+            "sea-villa",
+            "robot-room",
         ];
         assert_eq!(ALL_LIVE_BACKGROUNDS.len(), expected.len());
         for (id, wire) in ALL_LIVE_BACKGROUNDS.into_iter().zip(expected) {
@@ -2410,6 +2411,7 @@ mod tests {
         };
         let state = PerformanceCheckState {
             last_run_not_recorded: None,
+            owed: None,
             running: false,
             result: Some(result.clone()),
             stale: false,
@@ -2424,6 +2426,7 @@ mod tests {
         assert_eq!(decoded.result, Some(result));
         let idle = serde_json::to_string(&PerformanceCheckState {
             last_run_not_recorded: None,
+            owed: None,
             running: true,
             result: None,
             stale: false,

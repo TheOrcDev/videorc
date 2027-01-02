@@ -111,6 +111,25 @@ export function parseChangelogEntry(markdown, { filename }) {
   return { version, date, channel, platforms, title, summary, highlights, body: trimmedBody }
 }
 
+// The website links "@githubname" right after "Thanks" or "Thanks to", and
+// anywhere under a "Thank you" heading (videorc-web, lib/changelog-thanks.ts).
+// This finds the usual thank-yous it would leave plain. It is a guess, so
+// changelog:check only prints it: it must never hold up a release.
+export function thanksTheWebsiteCannotLink(entry) {
+  let inSection = false
+  return [entry.summary, ...entry.highlights, ...entry.body.split(/\n{2,}|\n(?=[-*] |#)/)]
+    .map((block) => block.trim().replace(/\s+/g, ' '))
+    .filter((line) => {
+      if (line.startsWith('#')) inSection = /^#+ (?:thank you|thanks)\W*$/i.test(line)
+      else if (inSection) return line.startsWith('- ') && !line.includes('@')
+      // "Thanks to Pete for the fix." and "Thanks for the fix, @petercr!"
+      return (
+        /(?:^|[.!?)] )Thanks(?: to)? [A-Za-z\d][\w-]*(?: [A-Z][\w-]*)?(?:[.!]| for\b)/.test(line) ||
+        /(?:^|[.!?)] )Thanks (?!(?:to )?@)[^.!?]*@\w/.test(line)
+      )
+    })
+}
+
 export async function loadChangelogEntries(directory) {
   const files = (await readdir(directory))
     .filter((name) => name.endsWith('.md') && name !== 'README.md')

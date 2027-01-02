@@ -329,17 +329,6 @@
       "name": "Canyon"
     },
     {
-      "id": "cloudbank",
-      "looks": [
-        {
-          "id": "storm-light",
-          "name": "Storm Light",
-          "posterAssetId": "live-cloudbank-storm-light"
-        }
-      ],
-      "name": "Cloudbank"
-    },
-    {
       "id": "frost",
       "looks": [
         {
@@ -349,6 +338,28 @@
         }
       ],
       "name": "Frost"
+    },
+    {
+      "id": "sea-villa",
+      "looks": [
+        {
+          "id": "daylight",
+          "name": "Daylight",
+          "posterAssetId": "live-sea-villa-daylight"
+        }
+      ],
+      "name": "Sea Villa"
+    },
+    {
+      "id": "robot-room",
+      "looks": [
+        {
+          "id": "neon",
+          "name": "Neon",
+          "posterAssetId": "live-robot-room-neon"
+        }
+      ],
+      "name": "Robot Room"
     }
   ]
 }

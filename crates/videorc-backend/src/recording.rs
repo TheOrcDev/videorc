@@ -1275,6 +1275,10 @@ pub(crate) struct FfmpegProgressBeacon {
     /// from `-stats_enc_post` lines (Linux stream legs, see
     /// `encoded_video_packet_stats_args`). Zero where nothing prints them.
     encoded_video_bytes: Arc<AtomicU64>,
+    /// FFmpeg has encoded a picture (Windows' raw path, see
+    /// `encoded_picture_stats_args`). Keeps the word for the start that waits
+    /// for it, however early it comes.
+    picture_encoded: Arc<tokio::sync::Notify>,
     /// Which FFmpeg outputs were announced and which have closed (issue
     /// #1623), read by the stop ladder.
     outputs: Arc<StdMutex<FfmpegOutputLedger>>,
@@ -1304,6 +1308,11 @@ impl FfmpegProgressBeacon {
 
     fn add_encoded_video_bytes(&self, bytes: u64) {
         self.encoded_video_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Ends once FFmpeg has encoded a picture; never where it prints none.
+    async fn picture_encoded(&self) {
+        self.picture_encoded.notified().await;
     }
 
     fn encoded_video_bytes(&self) -> u64 {
@@ -1787,6 +1796,10 @@ async fn relay_ffmpeg_stderr_teed<R>(
                     progress.add_encoded_video_bytes(bytes);
                     continue;
                 }
+                if raw_line.starts_with(ENCODED_PICTURE_STAT_PREFIX) {
+                    progress.picture_encoded.notify_one();
+                    continue;
+                }
                 if let Some(tee) = tee.as_ref() {
                     tee.offer(&raw_line);
                 }
@@ -1860,13 +1873,13 @@ async fn relay_ffmpeg_stderr_teed<R>(
 fn spawn_ffmpeg_output_startup_watchdog(
     state: AppState,
     session_id: String,
-    receiver: oneshot::Receiver<std::result::Result<(), String>>,
+    mut receiver: oneshot::Receiver<std::result::Result<(), String>>,
     started_at: Instant,
     deadline: Duration,
     pid: u32,
 ) {
     tokio::spawn(async move {
-        match wait_for_ffmpeg_output_startup(receiver, started_at, deadline).await {
+        match wait_for_ffmpeg_output_startup(&mut receiver, started_at, deadline).await {
             Ok(()) => {
                 let _ = emit_session_log(
                     &state,
@@ -1953,8 +1966,9 @@ const fn compositor_consumer_arms_in_place(consumer: CompositorFrameConsumer) ->
 /// software first frame is already paid; waiting on top for the first progress
 /// report cost ~650 ms of every Windows Record.
 /// For all of them the proof becomes a watchdog that fails the session if
-/// FFmpeg never reports progress. Windows' raw pipe keeps the synchronous
-/// proof: it is ready before FFmpeg has read a frame.
+/// FFmpeg never reports progress. Windows' raw pipe holds several frames and is
+/// ready before FFmpeg has read one, so there the start waits for FFmpeg's word
+/// that it encoded the first ([`ffmpeg_output_started`]).
 const fn defers_ffmpeg_output_startup_proof(output: EncoderBridgeVideoOutput) -> bool {
     match output {
         EncoderBridgeVideoOutput::VideoToolboxH264AnnexB
@@ -1979,10 +1993,38 @@ const fn start_waits_for_slow_ffmpeg(
     windows && !separate_files && !replay_only && !performance_check
 }
 
+/// What let a start show `Recording`.
+#[derive(Debug, PartialEq, Eq)]
+enum FfmpegOutputStarted {
+    /// The first progress report with media in it.
+    Progress,
+    /// The first encoded picture: FFmpeg opens every input before it encodes,
+    /// so it has read that picture and runs. Its first report is up to one
+    /// `-stats_period` away and is left to the watchdog.
+    Picture,
+}
+
+/// Waits for the first of FFmpeg's two words. A failure FFmpeg reported wins
+/// over a picture it encoded before.
+async fn ffmpeg_output_started(
+    receiver: &mut oneshot::Receiver<std::result::Result<(), String>>,
+    progress: &FfmpegProgressBeacon,
+    started_at: Instant,
+    deadline: Duration,
+) -> Result<FfmpegOutputStarted> {
+    tokio::select! {
+        biased;
+        result = wait_for_ffmpeg_output_startup(receiver, started_at, deadline) => {
+            result.map(|()| FfmpegOutputStarted::Progress)
+        }
+        () = progress.picture_encoded() => Ok(FfmpegOutputStarted::Picture),
+    }
+}
+
 /// `deadline` is absolute from `started_at` (the process spawn); see
 /// [`ffmpeg_output_startup_deadline`] for its value per input topology.
 async fn wait_for_ffmpeg_output_startup(
-    mut receiver: oneshot::Receiver<std::result::Result<(), String>>,
+    receiver: &mut oneshot::Receiver<std::result::Result<(), String>>,
     started_at: Instant,
     deadline: Duration,
 ) -> Result<()> {
@@ -2564,6 +2606,8 @@ pub struct ActiveRecording {
     pub output_path: Option<PathBuf>,
     pub stream_url: Option<String>,
     pub ffmpeg_path: String,
+    /// What the running clock and the length at Stop count from
+    /// ([`running_clock`]). The Library row and the file name keep the press.
     pub started_at: String,
     /// First authoritative video-content instant for encoder-bridge sessions.
     /// Captions use it to align cues when the user opts in after capture began.
@@ -4621,6 +4665,31 @@ fn linux_default_recordings_dir(
     videos.join("Videorc").join("Recordings")
 }
 
+/// The `startedAt` of a session that is still starting. A recording has none
+/// yet: its clock starts with its first picture ([`running_clock`]). A
+/// livestream keeps the press, as before.
+fn starting_clock(streams: bool, pressed_at: DateTime<Utc>) -> Option<String> {
+    streams.then(|| pressed_at.to_rfc3339())
+}
+
+/// The `startedAt` of a running session. A recording counts from its first
+/// picture, as markers, clips and captions do
+/// ([`ActiveRecording::capture_elapsed_seconds`]): on a slow start the clock
+/// showed seconds that are not in the file. The encoder bridge has set that
+/// moment before the session runs; FFmpeg's own graph never does and counts
+/// from now, when its output began.
+fn running_clock(
+    streams: bool,
+    pressed_at: DateTime<Utc>,
+    first_picture: Option<Instant>,
+) -> DateTime<Utc> {
+    if streams {
+        return pressed_at;
+    }
+    let recorded = first_picture.map_or(Duration::ZERO, |at| at.elapsed());
+    Utc::now() - recorded
+}
+
 /// FX8: Library titles read in the user's wall clock. Generic over the zone so
 /// the conversion is testable with a fixed offset (`Local` at the call site).
 fn session_title<Tz: chrono::TimeZone>(started_at: &DateTime<Utc>, tz: &Tz) -> String
@@ -4817,14 +4886,29 @@ struct RecordingStartupSceneLease {
 /// Commits the scene the D3D11 pump draws from its first tick: the app's, or
 /// with other cameras the one the capture config gives, because only a scene
 /// names them (plan 279 M10). Without the commit the pump would start with what
-/// the idle Preview showed. `None`: the pump starts from the layout alone.
+/// the idle Preview showed. `None`: the pump draws the scene the compositor
+/// already has.
+///
+/// #3622: a Clips buffer can start before the Preview's first scene commit,
+/// which the engine then refuses. With no scene in the compositor at all, the
+/// session would run without a scene revision and the Preview would wait for
+/// one until it ends, so the capture config's scene is committed here, as the
+/// CPU path does.
 #[cfg(any(target_os = "windows", test))]
 async fn commit_d3d11_startup_scene(
     state: &AppState,
     params: &StartSessionParams,
     active_screen: Option<StreamScreen>,
 ) -> Option<RecordingStartupSceneLease> {
-    if params.scene.is_none() && params.sources.cameras.is_empty() {
+    if params.scene.is_none()
+        && params.sources.cameras.is_empty()
+        && state
+            .compositor
+            .lock()
+            .await
+            .source_edit_snapshot()
+            .is_some()
+    {
         return None;
     }
     Some(
@@ -4959,8 +5043,11 @@ async fn suspend_preview_compositor_then_reset_session_diagnostics(
 
 pub async fn start_session(state: AppState, params: StartSessionParams) -> Result<RecordingStatus> {
     let performance_check = params.purpose.is_performance_check();
+    // The user's Record always wins over a background benchmark, and none
+    // begins until this start has answered.
+    let _user_start =
+        (!performance_check).then(|| crate::performance_check::UserStart::new(&state));
     if !performance_check {
-        // The user's Record always wins over a background benchmark.
         crate::performance_check::yield_to_capture(&state).await;
     }
     // Latency timeline (instant-record plan): marks are first-wins and the
@@ -5238,6 +5325,68 @@ fn requested_session_scene(params: &StartSessionParams) -> Scene {
     })
 }
 
+/// A start whose scene has no source at all, though its capture config selects
+/// a screen or a camera the layout shows, gets the capture config's sources;
+/// the background and the rest of the scene stay as sent. Returns whether it
+/// did.
+///
+/// The app sends its copy of the committed scene. Just after the backend
+/// started that is the default scene, which has no source, and the reload the
+/// app asks for is refused while a live background's picture is still being
+/// registered. The Clips buffer then ran with only the background, and as
+/// long as it ran it also refused the reload before Record: the take had no
+/// screen. A streamer's scene never has an empty source list: a source turned
+/// off stays in it, without a device or hidden.
+fn restore_selected_sources(params: &mut StartSessionParams) -> bool {
+    let Some(scene) = params
+        .scene
+        .as_ref()
+        .filter(|scene| scene.sources.is_empty())
+    else {
+        return false;
+    };
+    let configured = scene_from_capture_config(SceneConfigParams {
+        transition_ms: None,
+        sources: params.sources.clone(),
+        layout: params.layout.clone(),
+        video: Some(params.output.video.clone()),
+        background: scene.background.clone(),
+        protected_overlay_window_ids: Vec::new(),
+    });
+    let selected = configured.sources.iter().any(|source| {
+        source.kind == SceneSourceKind::TestPattern
+            || source.device_id.as_deref().is_some_and(|id| !id.is_empty())
+    });
+    if let Some(scene) = params.scene.as_mut().filter(|_| selected) {
+        scene.sources = configured.sources;
+    }
+    selected
+}
+
+/// The cameras this start may show, in its sources, layouts and scenes. An
+/// empty scene gets its sources in between: after a camera that may not run
+/// has left the selection, so the scene keeps no black box for it, and with
+/// the names the running cameras go by.
+async fn settle_session_sources(state: &AppState, params: &mut StartSessionParams) {
+    let renamed =
+        crate::camera_pool::keep_running_cameras(state, &mut params.sources, &params.layout).await;
+    renamed.in_layout(&mut params.layout);
+    if restore_selected_sources(params) {
+        tracing::warn!(
+            "[session-start] the app's scene had no source; the session uses the selected screen and camera"
+        );
+    }
+    if let Some(scene) = params.scene.as_mut() {
+        renamed.in_scene(scene);
+    }
+    if let Some(simulcast) = params.simulcast.as_mut() {
+        renamed.in_layout(&mut simulcast.layout);
+        if let Some(scene) = simulcast.scene.as_mut() {
+            renamed.in_scene(scene);
+        }
+    }
+}
+
 /// Plan 181: a buffer-only session composes exactly like a record-only
 /// session (same bridge, encoder posture, overlay plan) and writes no file;
 /// the replay ring is its only output. The request shape is kept in the
@@ -5264,18 +5413,7 @@ async fn start_session_with_timeline(
     starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
-    let renamed =
-        crate::camera_pool::keep_running_cameras(&state, &mut params.sources, &params.layout).await;
-    renamed.in_layout(&mut params.layout);
-    if let Some(scene) = params.scene.as_mut() {
-        renamed.in_scene(scene);
-    }
-    if let Some(simulcast) = params.simulcast.as_mut() {
-        renamed.in_layout(&mut simulcast.layout);
-        if let Some(scene) = simulcast.scene.as_mut() {
-            renamed.in_scene(scene);
-        }
-    }
+    settle_session_sources(&state, &mut params).await;
     // The app's word about this session's camera, noted once, as it arrives.
     // The start takes seconds and opens the camera again on its way: what the
     // app says meanwhile stays. A performance check records nobody's camera.
@@ -5602,7 +5740,7 @@ async fn start_session_with_timeline(
         if params.purpose.is_performance_check() {
             // Benchmark rows never reach the Library and must not replace the
             // user's remembered capture; the performance check deletes them.
-            state.database.mark_session_performance_check(&session_id)?;
+            crate::performance_check::adopt_session(&state, &session_id)?;
         } else {
             // `params` holds each destination's key from the secret store
             // (hydrated above); the saved copy holds none.
@@ -7627,6 +7765,7 @@ async fn start_session_with_timeline(
                 stream_fifo_path,
                 encoder_bridge_video_output,
                 stream_output,
+                use_windows_d3d11_media,
                 replay_output.as_ref(),
             )?
         } else {
@@ -7740,7 +7879,7 @@ async fn start_session_with_timeline(
             session_id: Some(session_id.clone()),
             output_path: output_path.as_ref().map(|path| path.display().to_string()),
             stream_url: stream_url.clone(),
-            started_at: Some(started_at.to_rfc3339()),
+            started_at: starting_clock(params.output.stream_enabled, started_at),
             audio_tracks: audio_tracks.clone(),
             pipeline: Some(pipeline.status()),
             duration_ms: None,
@@ -8620,13 +8759,18 @@ async fn start_session_with_timeline(
             deferred_ffmpeg_output_startup = Some(receiver);
             Ok(())
         }
-        Some(receiver) => {
-            wait_for_ffmpeg_output_startup(
-                receiver,
+        Some(mut receiver) => {
+            let started = ffmpeg_output_started(
+                &mut receiver,
+                &ffmpeg_progress,
                 ffmpeg_output_startup_started_at,
                 ffmpeg_output_startup_deadline(capture.microphone.as_ref()),
             )
-            .await
+            .await;
+            if matches!(started, Ok(FfmpegOutputStarted::Picture)) {
+                deferred_ffmpeg_output_startup = Some(receiver);
+            }
+            started.map(|_| ())
         }
         None => Ok(()),
     };
@@ -8813,7 +8957,12 @@ async fn start_session_with_timeline(
         output_path: output_path.clone(),
         stream_url,
         ffmpeg_path: ffmpeg_path.clone(),
-        started_at: started_at.to_rfc3339(),
+        started_at: running_clock(
+            params.output.stream_enabled,
+            started_at,
+            video_epoch.get().copied(),
+        )
+        .to_rfc3339(),
         capture_epoch: video_epoch.clone(),
         capture_started_fallback: Instant::now(),
         voice_take: (gate_still_by_design && output_path.is_some()).then(VoiceTakeJoin::default),
@@ -12660,6 +12809,59 @@ fn audio_levels_event(
     })
 }
 
+/// After a pause this long a Clips buffer starts again: a clip should not hold
+/// the silent, frozen stretch of a computer that slept, or what came before it.
+const CLIPS_RESTART_AFTER_PAUSE: Duration = Duration::from_secs(10);
+
+/// Whether this computer slept, or paused all of Videorc, under a session
+/// that only keeps Clips. A recording is never restarted: it is the user's.
+fn clips_buffer_slept(replay_only: bool, stop_requested: bool, since_last: Duration) -> bool {
+    replay_only
+        && !stop_requested
+        && since_last >= NATIVE_AUDIO_SAMPLE_INTERVAL + CLIPS_RESTART_AFTER_PAUSE
+}
+
+/// The time from one sample to the next, the sampler's own work included: a
+/// computer can sleep while the sampler waits for a lock, not only for its tick.
+struct SampleGap {
+    last_sample: Instant,
+}
+impl SampleGap {
+    fn new(now: Instant) -> Self {
+        Self { last_sample: now }
+    }
+
+    fn sample(&mut self, now: Instant) -> Duration {
+        now.saturating_duration_since(std::mem::replace(&mut self.last_sample, now))
+    }
+}
+
+/// End the buffer the way a source change does. The app's Clips switch is
+/// still on, so it starts a new one, with nothing from before the pause.
+async fn restart_clips_buffer_after_pause(state: AppState, session_id: &str) {
+    state.emit_log(
+        "info",
+        "This computer slept while Clips was on; the Clips buffer starts again.",
+    );
+    // The stop ends this session's own tasks, so it runs in its own.
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        if let Err(error) = stop_recording_of(
+            state.clone(),
+            SessionStopParams::default(),
+            &session_id,
+            async {},
+        )
+        .await
+        {
+            state.emit_log(
+                "warn",
+                format!("The Clips buffer could not end after this computer slept: {error}"),
+            );
+        }
+    });
+}
+
 /// Live mic-stats sampler: while this session is the active recording, periodically read
 /// the CoreAudio capture counters and emit updated diagnostics, so `micCapturedFrames` /
 /// `micDroppedFrames` and the derived capture-coverage gap signal update *during* the run
@@ -12671,8 +12873,10 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
     let mut audio_output_failure_reported = false;
     let mut microphone_generation = 0;
     let microphone_reopen_attempts = Arc::new(AtomicU32::new(0));
+    let mut sample_gap = SampleGap::new(Instant::now());
     loop {
         ticker.tick().await;
+        let since_last = sample_gap.sample(Instant::now());
         let counters = {
             let recording = state.recording.lock().await;
             match recording.as_ref() {
@@ -12700,6 +12904,7 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
                                 .sound_missing_ms
                                 .and_then(|ms| sound_missing_message(active, ms, false)),
                             active.stop_requested,
+                            active.replay_only,
                         )
                     })
                 }
@@ -12725,10 +12930,16 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
             denoise_events,
             sound_missing,
             stop_requested,
+            replay_only,
         )) = counters
         else {
             return;
         };
+
+        if clips_buffer_slept(replay_only, stop_requested, since_last) {
+            restart_clips_buffer_after_pause(state, &session_id).await;
+            return;
+        }
 
         // The bus gave up writing PCM because FFmpeg stopped reading it for
         // its 5 s write deadline (2026-11-03 Iris Xe take: 2.8 s of
@@ -13052,6 +13263,21 @@ fn emit_sound_missing_health_event(state: &AppState, session_id: &str, message: 
         SOUND_MISSING_CODE,
         message,
     );
+}
+
+/// W424: the take ended with sound missing. The notice gets the whole amount,
+/// and the Library keeps it with the take.
+fn finish_sound_missing(state: &AppState, session_id: &str, missing_ms: u64, message: &str) {
+    if let Err(error) = state
+        .database
+        .set_session_sound_missing(session_id, missing_ms)
+    {
+        state.emit_log(
+            "warn",
+            format!("Could not keep how much sound is missing from session {session_id}: {error}"),
+        );
+    }
+    emit_sound_missing_health_event(state, session_id, message);
 }
 
 /// `None` for a session nobody keeps: Clips alone, or the performance check.
@@ -13660,6 +13886,18 @@ fn persist_finalization_or_recovery_with_fault(
     if crate::replay_buffer::is_rowless_session(state, &finalization.session_id) {
         return Ok(());
     }
+    // A performance check removes its rows and files itself. One whose start
+    // was cut off may end after that: a recovery file for it would be tried
+    // in vain at every launch.
+    if state
+        .performance_check
+        .made_session(&finalization.session_id)
+    {
+        return state
+            .database
+            .finalize_session_with_diagnostics(finalization)
+            .map_err(|error| format!("A performance check's session was not stored: {error:#}"));
+    }
     // A pre-existing record may still own a partial or published MP4 while the
     // live terminal path falls back to the MKV. In that case it remains the
     // single authority: replacing or clearing it with a staging-less fallback
@@ -13933,9 +14171,9 @@ async fn monitor_session(
                     unreported_source_loss_after_ms: observation.losses,
                     unreported_recoveries: observation.recoveries,
                     unreported_output_stalls: observation.output_stalls,
-                    unreported_sound_missing: observation
+                    sound_missing: observation
                         .sound_missing_ms
-                        .and_then(|ms| sound_missing_message(active, ms, true)),
+                        .and_then(|ms| Some((ms, sound_missing_message(active, ms, true)?))),
                     unreported_denoise_events: observation.denoise_events,
                     system_audio: system_audio_sample(active),
                 }
@@ -14321,8 +14559,8 @@ async fn monitor_session(
         for report in &native_audio_stats.unreported_output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
         }
-        if let Some(message) = &native_audio_stats.unreported_sound_missing {
-            emit_sound_missing_health_event(&state, &session_id, message);
+        if let Some((missing_ms, message)) = &native_audio_stats.sound_missing {
+            finish_sound_missing(&state, &session_id, *missing_ms, message);
         }
         for recovery in &native_audio_stats.unreported_recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -16892,8 +17130,8 @@ struct NativeAudioStats {
     /// Recoveries and output stalls the sampler had not reported (plan 076).
     unreported_recoveries: Vec<crate::session_audio::SourceRecovery>,
     unreported_output_stalls: Vec<crate::session_audio::OutputStallReport>,
-    /// What the take's missing sound came to, when the sampler last said less.
-    unreported_sound_missing: Option<String>,
+    /// What the take's missing sound came to, in ms and in words.
+    sound_missing: Option<(u64, String)>,
     /// Noise reduction episodes the sampler had not reported.
     unreported_denoise_events: Vec<crate::session_audio::MicrophoneDenoiseSilencedEvent>,
     /// Final system-audio counters and events the sampler had not reported
@@ -26001,6 +26239,10 @@ fn bridge_compositor_ffmpeg_args_with_encoder_and_replay(
                     video_output,
                     !stream_targets.is_empty(),
                 ));
+                args.extend(encoded_picture_stats_args(
+                    encoder.platform,
+                    performance_check,
+                ));
             }
             EncoderBridgeVideoOutput::VideoToolboxH264AnnexB
             | EncoderBridgeVideoOutput::VideoToolboxH264MpegTs
@@ -26161,6 +26403,7 @@ fn bridge_compositor_split_output_ffmpeg_args(
         stream_fifo_path,
         recording_video_output,
         stream_output,
+        false,
         None,
     )
 }
@@ -26175,6 +26418,9 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
     stream_fifo_path: &Path,
     recording_video_output: EncoderBridgeVideoOutput,
     stream_output: CompositorAuxiliaryOutput,
+    // Both D3D11 writers count from audio sample zero; every other bridge
+    // writer counts from its own start.
+    legs_share_a_clock: bool,
     replay: Option<&ReplayOutput>,
 ) -> Result<Vec<String>> {
     validate_stream_targets_for_ffmpeg(stream_targets)?;
@@ -26223,6 +26469,17 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
         params.output.video.fps,
         ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS,
     )?;
+    if legs_share_a_clock {
+        // #3322: FFmpeg moves every input's first picture to zero. A Windows
+        // stream leg starts after the recording leg (its pipe opens only once
+        // FFmpeg probed the recording's), and both share one audio track:
+        // keep the distance their timestamps carry, or the stream's sound is
+        // late by it.
+        args.extend([
+            "-isync".to_string(),
+            recording_video_input_index.to_string(),
+        ]);
+    }
     let stream_video_input_index = append_bridge_encoded_video_input_args(
         &mut args,
         &mut next_input_index,
@@ -26295,6 +26552,9 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
         microphone_graph_gain: input_layout.microphone_graph_gain,
         microphone_is_linux_pulse: input_layout.microphone_is_linux_pulse,
     };
+    // The advance makes up for a stream leg's late first picture. Legs on one
+    // clock have no such lateness, so there it would put the sound early.
+    let advance_stream_audio = !legs_share_a_clock;
     let mut stream_routes = Vec::new();
     let mut uses_recording_stream_input = false;
     let mut uses_companion_stream_input = false;
@@ -26355,7 +26615,7 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
                 &stream_input_layout,
                 &params.audio,
                 target,
-                true,
+                advance_stream_audio,
                 recording_video_output,
                 video_fps,
             );
@@ -26373,7 +26633,7 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
             &stream_input_layout,
             &params.audio,
             target,
-            true,
+            advance_stream_audio,
             recording_video_output,
             stream_video.fps,
         );
@@ -26381,6 +26641,17 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
 
     Ok(args)
 }
+
+/// The longest gap FFmpeg keeps in the encoded picture. The bridge leaves the
+/// time it did not run (this computer slept) as an explicit gap and the audio
+/// bus fills it with silence. FFmpeg closes an MPEG-TS gap over 10 s on its
+/// own: it then reads the sound at the picture's pace, so the bus trails by
+/// the whole gap for good and drops every later sound. While FFmpeg works
+/// through the silence it takes no pictures, and a picture that cannot get
+/// into the pipe for 2 s (`MEDIA_FOUNDATION_FIFO_WRITE_HARD_TIMEOUT`) ends the
+/// output: on half a core at 50 Mbit/s a 10 minute gap already takes 1.6 s
+/// (review of #3633). Past 5 minutes the gap is closed as before.
+const BRIDGE_KEPT_GAP_SECONDS: u32 = 300;
 
 pub(crate) fn bridge_ffmpeg_base_args() -> Vec<String> {
     vec![
@@ -26507,6 +26778,8 @@ fn append_bridge_recording_input_args(
                 ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS,
             ));
             args.extend([
+                "-dts_delta_threshold".to_string(),
+                BRIDGE_KEPT_GAP_SECONDS.to_string(),
                 "-f".to_string(),
                 "mpegts".to_string(),
                 "-i".to_string(),
@@ -26574,6 +26847,8 @@ pub(crate) fn append_bridge_encoded_video_input_args(
                 MINIMAL_ENCODED_MPEGTS_INPUT_PROBE_BYTES.to_string(),
                 "-analyzeduration".to_string(),
                 "0".to_string(),
+                "-dts_delta_threshold".to_string(),
+                BRIDGE_KEPT_GAP_SECONDS.to_string(),
                 "-f".to_string(),
                 "mpegts".to_string(),
                 "-i".to_string(),
@@ -35317,6 +35592,30 @@ fn encoded_video_packet_stats_args(
     ]
 }
 
+/// What a line starts with that says FFmpeg encoded a picture.
+const ENCODED_PICTURE_STAT_PREFIX: &str = "videorc_picture_encoded=";
+
+/// The output options that make FFmpeg say on stderr that it encoded a
+/// picture. Windows with the software encoder only: its raw pipe takes the first pictures before
+/// FFmpeg has read one, and the first progress report comes a fixed half
+/// second later. Apart from [`encoded_video_packet_stats_args`], so no
+/// stream diagnostics count these. A performance check keeps the later word:
+/// its measuring starts that long after `Recording`.
+fn encoded_picture_stats_args(
+    platform: FfmpegH264Platform,
+    performance_check: bool,
+) -> Vec<String> {
+    if platform != FfmpegH264Platform::WindowsSoftware || performance_check {
+        return Vec::new();
+    }
+    vec![
+        "-stats_enc_post:v:0".to_string(),
+        "pipe:2".to_string(),
+        "-stats_enc_post_fmt:v:0".to_string(),
+        format!("{ENCODED_PICTURE_STAT_PREFIX}{{n}}"),
+    ]
+}
+
 fn parse_encoded_video_packet_bytes(line: &str) -> Option<u64> {
     line.trim()
         .strip_prefix(ENCODED_VIDEO_PACKET_STAT_PREFIX)?
@@ -35569,6 +35868,66 @@ mod tests {
             sound_missing_words(12_000, false, true, true),
             "This computer couldn't keep up, so about 12 seconds of sound are missing from your stream. Next time, close other apps or choose a lower resolution in Output settings."
         );
+    }
+
+    /// On a slow start the clock showed 0:04 with 1.7 s in the file.
+    #[test]
+    fn a_recording_counts_from_its_first_picture_and_a_livestream_from_the_press() {
+        let pressed_at = Utc::now() - chrono::Duration::seconds(10);
+        assert_eq!(starting_clock(false, pressed_at), None);
+        assert_eq!(
+            starting_clock(true, pressed_at),
+            Some(pressed_at.to_rfc3339())
+        );
+
+        let first_picture = Instant::now()
+            .checked_sub(Duration::from_secs(3))
+            .expect("this computer runs for more than 3 s");
+        let live = running_clock(true, pressed_at, Some(first_picture));
+        assert_eq!(live, pressed_at);
+
+        // What the app shows is what markers and clips count.
+        let mut take = test_active_recording_stub("take");
+        take.capture_epoch.set(first_picture).unwrap();
+        take.started_at = running_clock(false, pressed_at, Some(first_picture)).to_rfc3339();
+        let status = take.status(RecordingState::Recording, None);
+        let shown_ms =
+            recording_duration_ms(&status.started_at.unwrap(), &Utc::now().to_rfc3339()).unwrap();
+        let marked_ms = (take.capture_elapsed_seconds() * 1000.0) as i64;
+        assert!(shown_ms >= 3_000, "{shown_ms}");
+        assert!((shown_ms - marked_ms).abs() < 500, "{shown_ms} {marked_ms}");
+
+        // FFmpeg's own graph names no first picture.
+        let legacy = running_clock(false, pressed_at, None);
+        assert!(legacy > pressed_at + chrono::Duration::seconds(9));
+    }
+
+    /// W424: the end of a take leaves the whole amount, in the notice and in the
+    /// Library. A take that kept its sound has none.
+    #[tokio::test]
+    async fn a_finished_take_keeps_how_much_sound_is_missing() {
+        let state = test_state();
+        for id in ["lost", "whole"] {
+            state.database.ensure_fake_live_chat_session(id).unwrap();
+        }
+        finish_sound_missing(&state, "lost", 3_200, "The whole amount.");
+
+        let page = state.database.list_session_items_page(None, 10).unwrap();
+        let missing = |id: &str| {
+            let item = page.items.iter().find(|item| item.id == id).unwrap();
+            item.sound_missing_ms
+        };
+        assert_eq!(missing("lost"), Some(3_200));
+        assert_eq!(missing("whole"), None);
+        let said: Vec<_> = state
+            .database
+            .list_health_events("lost")
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.code == SOUND_MISSING_CODE)
+            .map(|event| event.message)
+            .collect();
+        assert_eq!(said, ["The whole amount."]);
     }
 
     /// Clips alone and the performance check keep no take to warn about.
@@ -36619,7 +36978,7 @@ mod tests {
             unreported_source_loss_after_ms: vec![],
             unreported_recoveries: vec![],
             unreported_output_stalls: vec![],
-            unreported_sound_missing: None,
+            sound_missing: None,
             unreported_denoise_events: vec![],
             system_audio: None,
         };
@@ -41368,7 +41727,7 @@ mod tests {
             commit_d3d11_startup_scene(&state, &params, None)
                 .await
                 .is_none(),
-            "one camera and no scene start from the layout alone"
+            "one camera and no scene keep the committed scene"
         );
         assert_eq!(cameras_on_air(&state).await, [""; 0]);
 
@@ -41378,6 +41737,42 @@ mod tests {
         let mut shown = cameras_on_air(&state).await;
         shown.sort();
         assert_eq!(shown, ["camera:avfoundation:0", "camera:avfoundation:7"]);
+    }
+
+    /// #3622: a Clips buffer that starts before the Preview's first scene
+    /// commit gives the compositor a scene, and so a revision the Preview can
+    /// match. A session after it keeps that scene.
+    #[tokio::test]
+    async fn a_d3d11_start_with_no_scene_anywhere_commits_the_capture_configs() {
+        let state = test_state();
+        assert_eq!(state.compositor.lock().await.status.scene_revision, None);
+
+        let params = base_params(true, false);
+        let lease = commit_d3d11_startup_scene(&state, &params, None).await;
+        let revision = lease
+            .as_ref()
+            .expect("nothing else committed a scene")
+            .scene_revision;
+        {
+            let compositor = state.compositor.lock().await;
+            assert_eq!(compositor.status.scene_revision, Some(revision));
+            let edit = compositor
+                .source_edit_snapshot()
+                .expect("the pump has a scene to draw");
+            assert_eq!(
+                edit.scenes().next(),
+                Some(&requested_session_scene(&params)),
+                "the scene is the one the capture config gives"
+            );
+        }
+        drop(lease);
+
+        assert!(
+            commit_d3d11_startup_scene(&state, &params, None)
+                .await
+                .is_none(),
+            "the next session draws the committed scene"
+        );
     }
 
     #[test]
@@ -41675,6 +42070,59 @@ mod tests {
             .filter_map(|event| event.payload["state"].as_str().map(str::to_string))
             .find(|state| state == "idle" || state == "failed")
             .expect("a terminal status")
+    }
+
+    /// The computer slept while the sampler did its own work, after its tick:
+    /// the next tick is overdue and returns at once, and still sees the pause.
+    #[test]
+    fn a_sleep_during_the_samplers_own_work_restarts_clips() {
+        let start = Instant::now();
+        let mut gap = SampleGap::new(start);
+        let ticked = start + NATIVE_AUDIO_SAMPLE_INTERVAL;
+        assert!(!clips_buffer_slept(true, false, gap.sample(ticked)));
+        let woke = ticked + Duration::from_secs(40);
+        assert!(clips_buffer_slept(true, false, gap.sample(woke)));
+        // One sleep is seen once.
+        let next = woke + NATIVE_AUDIO_SAMPLE_INTERVAL;
+        assert!(!clips_buffer_slept(true, false, gap.sample(next)));
+    }
+
+    /// After a sleep a Clips buffer gets a planned stop, not a crash, so the
+    /// app, whose switch is still on, starts a new one. Another session that
+    /// took over meanwhile is left alone.
+    #[tokio::test]
+    async fn a_clips_buffer_that_slept_is_asked_to_stop() {
+        let slept = Duration::from_secs(38);
+        assert!(clips_buffer_slept(true, false, slept));
+        // A busy computer, a recording, and a stop already on its way.
+        assert!(!clips_buffer_slept(true, false, Duration::from_secs(4)));
+        assert!(!clips_buffer_slept(false, false, slept));
+        assert!(!clips_buffer_slept(true, true, slept));
+
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let session_id = "clips-slept";
+        let (_ring, mut child, stop_intent) = running_clips_buffer(&state, session_id).await;
+
+        restart_clips_buffer_after_pause(state.clone(), "clips-before").await;
+        sleep(Duration::from_millis(50)).await;
+        assert!(
+            !state
+                .recording
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .stop_requested,
+            "the running session is not the one that slept"
+        );
+
+        restart_clips_buffer_after_pause(state.clone(), session_id).await;
+        timeout(Duration::from_secs(10), stop_intent)
+            .await
+            .expect("the stop is asked for")
+            .expect("the session was still there");
+        let _ = child.start_kill();
     }
 
     /// Record takes over from Clips and kills its FFmpeg at once. The
@@ -51260,6 +51708,109 @@ mod tests {
     }
 
     #[test]
+    fn a_start_with_an_empty_scene_gets_the_selected_sources() {
+        let mut params = base_params(true, false);
+        params.sources.screen_id = Some("screen:one".into());
+        params.sources.window_id = None;
+        params.sources.camera_id = Some("camera:one".into());
+        params.sources.test_pattern = false;
+        params.layout.arrangement_mode = crate::protocol::ArrangementMode::Preset;
+        params.layout.layout_preset = LayoutPreset::ScreenCamera;
+        let configured = requested_session_scene(&params);
+        assert_eq!(configured.sources.len(), 2);
+        let background: EffectiveSceneBackground = serde_json::from_value(serde_json::json!({
+            "assetId": "live-side-rays",
+            "managedAssetPath": "/managed/side-rays.png",
+            "fit": "fill",
+            "scale": 100.0,
+            "offsetX": 0.0,
+            "offsetY": 0.0,
+            "blurPx": 0.0,
+            "dimPercent": 0.0,
+            "saturationPercent": 100.0,
+            "vignettePercent": 0.0,
+            "visibilityPercent": 20.0,
+        }))
+        .expect("a background");
+        let empty = Scene {
+            sources: Vec::new(),
+            background: Some(background),
+            ..configured.clone()
+        };
+
+        params.scene = Some(empty.clone());
+        assert!(restore_selected_sources(&mut params));
+        let scene = params.scene.clone().expect("a scene");
+        assert_eq!(scene.sources, configured.sources);
+        assert_eq!(scene.background, empty.background);
+
+        // A screen the layout hides comes back hidden.
+        let mut screen_hidden = params.clone();
+        screen_hidden.layout.source_visibility.capture = false;
+        screen_hidden.scene = Some(empty.clone());
+        assert!(restore_selected_sources(&mut screen_hidden));
+        let scene_hidden = screen_hidden.scene.expect("a scene");
+        assert!(scene_hidden.sources.iter().all(|source| {
+            source.device_id.as_deref() != Some("screen:one") || !source.visible
+        }));
+
+        // A scene with its sources stays as sent, hidden or turned off too.
+        let mut hidden = scene.clone();
+        hidden.sources.truncate(1);
+        hidden.sources[0].visible = false;
+        hidden.sources[0].device_id = None;
+        params.scene = Some(hidden.clone());
+        assert!(!restore_selected_sources(&mut params));
+        assert_eq!(params.scene.as_ref(), Some(&hidden));
+
+        // Nothing selected: nothing to bring back.
+        params.sources.screen_id = None;
+        params.sources.camera_id = None;
+        params.scene = Some(empty.clone());
+        assert!(!restore_selected_sources(&mut params));
+        assert_eq!(params.scene, Some(empty));
+
+        // No scene: the capture config describes it already.
+        params.scene = None;
+        assert!(!restore_selected_sources(&mut params));
+        assert!(params.scene.is_none());
+    }
+
+    /// Review of #3627: a second camera that may not run leaves the start
+    /// before the empty scene is filled, so the main camera has the whole
+    /// picture and no box stays black.
+    #[tokio::test]
+    async fn an_empty_scene_is_filled_without_a_camera_that_is_not_ready() {
+        let mut params = base_params(true, false);
+        params.sources.screen_id = None;
+        params.sources.window_id = None;
+        params.sources.camera_id = Some("camera:main".into());
+        params.sources.cameras = vec!["camera:not-ready".into()];
+        params.sources.test_pattern = false;
+        params.layout.arrangement_mode = crate::protocol::ArrangementMode::Preset;
+        params.layout.layout_preset = LayoutPreset::DualSplit;
+        let both = requested_session_scene(&params);
+        assert_eq!(both.sources.len(), 2, "the split has a box for each");
+        params.scene = Some(Scene {
+            sources: Vec::new(),
+            ..both
+        });
+
+        settle_session_sources(&test_state(), &mut params).await;
+
+        assert!(params.sources.cameras.is_empty());
+        let scene = params.scene.clone().expect("a scene");
+        let cameras: Vec<_> = scene
+            .sources
+            .iter()
+            .map(|source| source.device_id.as_deref())
+            .collect();
+        assert_eq!(cameras, [Some("camera:main")]);
+        params.scene = None;
+        assert_eq!(scene.sources, requested_session_scene(&params).sources);
+    }
+
+    #[test]
     fn buffer_only_session_never_arms_separate_source_recordings() {
         let separate = Some(crate::protocol::SeparateSourceRecordingsSettings {
             enabled: true,
@@ -51916,6 +52467,7 @@ mod tests {
                 Path::new("/tmp/videorc-ring-stream.h264"),
                 EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
                 stream_output,
+                false,
                 Some(&ring()),
             )
             .unwrap();
@@ -53570,6 +54122,90 @@ mod tests {
         );
         assert_eq!(args.iter().filter(|arg| *arg == "-c:v").count(), 3);
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "copy").count(), 3);
+    }
+
+    /// #3322: a D3D11 stream leg starts after the recording leg and both
+    /// count from audio sample zero, so FFmpeg keeps the distance between
+    /// their timestamps, and no leg's sound is moved on top of that. No other
+    /// bridge's arguments change.
+    #[test]
+    fn split_output_stream_leg_keeps_its_distance_from_the_recording_only_on_d3d11() {
+        const IN_PLACE: &str = "aresample=async=1:first_pts=0,apad";
+        const ADVANCED: &str =
+            "atrim=start=0.130,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,apad";
+        let mut params = base_params(true, true);
+        params.output.video = VideoSettings {
+            preset: VideoPreset::Record4k30,
+            width: 3840,
+            height: 2160,
+            fps: 30,
+            bitrate_kbps: 30_000,
+        };
+        let mut streaming = streaming_for(&[(
+            StreamPlatform::Youtube,
+            "rtmp://a.rtmp.youtube.com/live2",
+            "yt",
+        )]);
+        streaming.default_output_preset = VideoPreset::StreamSafe1080p30;
+        streaming.default_bitrate_kbps = 6000;
+        params.streaming = Some(streaming.clone());
+        let targets = stream_targets_from_streaming(&streaming).unwrap();
+        // The second session streams horizontal and vertical: the horizontal
+        // leg shares the recording's picture.
+        for (params, targets) in [(params, targets), simulcast_split_params(true)] {
+            for (output, d3d11) in [
+                (
+                    EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+                    true,
+                ),
+                (
+                    EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+                    false,
+                ),
+                (EncoderBridgeVideoOutput::VideoToolboxH264MpegTs, false),
+            ] {
+                let stream_output = recording_compositor_stream_output(&params, output)
+                    .unwrap()
+                    .expect("split stream output");
+                let args = bridge_compositor_split_output_ffmpeg_args_with_replay(
+                    &CaptureInputs {
+                        video: VideoInput::TestPattern,
+                        camera_device_name: None,
+                        microphone: Some(MicrophoneInput::SessionPcm {
+                            fifo_path: PathBuf::from("/tmp/videorc-isync-audio.f32le"),
+                        }),
+                    },
+                    &params,
+                    Some(Path::new("/tmp/videorc-isync.mkv")),
+                    &targets,
+                    Path::new("/tmp/videorc-isync-recording"),
+                    Path::new("/tmp/videorc-isync-stream"),
+                    output,
+                    stream_output,
+                    d3d11,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(ffmpeg_inputs(&args)[1], "/tmp/videorc-isync-recording");
+                assert_eq!(
+                    input_arg_value(&args, "/tmp/videorc-isync-stream", "-isync"),
+                    d3d11.then_some("1"),
+                    "{output:?}"
+                );
+                assert_eq!(
+                    args.iter().filter(|arg| *arg == "-isync").count(),
+                    usize::from(d3d11)
+                );
+                let filters: Vec<&str> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "-af")
+                    .map(|pair| pair[1].as_str())
+                    .collect();
+                let mut expected = vec![IN_PLACE];
+                expected.resize(targets.len() + 1, if d3d11 { IN_PLACE } else { ADVANCED });
+                assert_eq!(filters, expected, "{output:?}, D3D11 {d3d11}");
+            }
+        }
     }
 
     #[test]
@@ -56899,17 +57535,20 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             .checked_sub(FFMPEG_OUTPUT_STARTUP_TIMEOUT + Duration::from_millis(1))
             .unwrap();
 
-        let (ready_sender, ready) = oneshot::channel();
+        let (ready_sender, mut ready) = oneshot::channel();
         ready_sender.send(Ok(())).unwrap();
-        wait_for_ffmpeg_output_startup(ready, expired_start, FFMPEG_OUTPUT_STARTUP_TIMEOUT)
+        wait_for_ffmpeg_output_startup(&mut ready, expired_start, FFMPEG_OUTPUT_STARTUP_TIMEOUT)
             .await
             .unwrap();
 
-        let (_pending_sender, pending) = oneshot::channel();
-        let error =
-            wait_for_ffmpeg_output_startup(pending, expired_start, FFMPEG_OUTPUT_STARTUP_TIMEOUT)
-                .await
-                .unwrap_err();
+        let (_pending_sender, mut pending) = oneshot::channel();
+        let error = wait_for_ffmpeg_output_startup(
+            &mut pending,
+            expired_start,
+            FFMPEG_OUTPUT_STARTUP_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains(&format!(
             "within {}ms of process spawn",
             FFMPEG_OUTPUT_STARTUP_TIMEOUT.as_millis()
@@ -56922,8 +57561,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let expired_start = Instant::now()
             .checked_sub(dshow_deadline + Duration::from_millis(1))
             .unwrap();
-        let (_pending_sender, pending) = oneshot::channel();
-        let error = wait_for_ffmpeg_output_startup(pending, expired_start, dshow_deadline)
+        let (_pending_sender, mut pending) = oneshot::channel();
+        let error = wait_for_ffmpeg_output_startup(&mut pending, expired_start, dshow_deadline)
             .await
             .unwrap_err();
         assert!(
@@ -56933,6 +57572,146 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             )),
             "{error}"
         );
+    }
+
+    /// Windows with a software encoder: `Recording` shows at the first picture
+    /// FFmpeg encoded. Its first progress report comes up to one
+    /// `-stats_period` later, and the watchdog still gets that one.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_ends_with_the_first_encoded_picture() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let (event_sender, mut events) = mpsc::channel(256);
+        let (ready_sender, mut ready) = oneshot::channel();
+        let progress = FfmpegProgressBeacon::default();
+        let relay = tokio::spawn(relay_ffmpeg_stderr(
+            BufReader::new(reader),
+            event_sender,
+            Some(ready_sender),
+            progress.clone(),
+        ));
+        let spawned = Instant::now();
+        let wait = Duration::from_secs(20);
+
+        // Nothing FFmpeg says before that lets the start end.
+        writer
+            .write_all(b"[warning] deprecated pixel format\nframe=0\nout_time_us=0\n")
+            .await
+            .unwrap();
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                ffmpeg_output_started(&mut ready, &progress, spawned, wait)
+            )
+            .await
+            .is_err()
+        );
+
+        writer
+            .write_all(b"videorc_picture_encoded=0\nvideorc_picture_encoded=1\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            ffmpeg_output_started(&mut ready, &progress, spawned, wait)
+                .await
+                .unwrap(),
+            FfmpegOutputStarted::Picture
+        );
+        assert_eq!(progress.encoded_video_bytes(), 0, "no stream counts them");
+
+        writer.write_all(b"out_time_us=500000\n").await.unwrap();
+        wait_for_ffmpeg_output_startup(&mut ready, spawned, wait)
+            .await
+            .expect("the watchdog's proof");
+
+        drop(writer);
+        relay.await.unwrap();
+        while let Some(event) = events.recv().await {
+            if let FfmpegStderrEvent::Line(line) = event {
+                assert!(!line.contains("videorc_picture_encoded"), "{line}");
+            }
+        }
+    }
+
+    /// FFmpeg that fails still fails the start, also right after a picture.
+    #[tokio::test]
+    async fn a_start_reports_ffmpegs_failure_before_its_picture() {
+        let (event_sender, _events) = mpsc::channel(256);
+        let (ready_sender, mut ready) = oneshot::channel();
+        let progress = FfmpegProgressBeacon::default();
+        relay_ffmpeg_stderr(
+            BufReader::new(
+                &b"videorc_picture_encoded=0\nCould not write header for output file #0\n"[..],
+            ),
+            event_sender,
+            Some(ready_sender),
+            progress.clone(),
+        )
+        .await;
+        let error = ffmpeg_output_started(
+            &mut ready,
+            &progress,
+            Instant::now(),
+            FFMPEG_OUTPUT_STARTUP_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Could not write header"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn only_a_windows_take_from_raw_pictures_prints_each_encoded_one() {
+        let capture = CaptureInputs {
+            video: VideoInput::TestPattern,
+            camera_device_name: None,
+            microphone: None,
+        };
+        let args = |platform, video_output, streams: bool| {
+            let params = base_params(true, streams);
+            let targets = if streams {
+                vec![build_stream_url(&params.output.rtmp).unwrap()]
+            } else {
+                Vec::new()
+            };
+            bridge_compositor_ffmpeg_args_with_encoder(
+                &capture,
+                &params,
+                Some(Path::new("/tmp/videorc-raw.mkv")),
+                &targets,
+                Path::new("/tmp/videorc-bridge-raw.yuv"),
+                video_output,
+                &ResolvedFfmpegH264Encoder::for_platform(platform),
+            )
+            .unwrap()
+        };
+        let raw = EncoderBridgeVideoOutput::RawYuv420p;
+        for streams in [false, true] {
+            let args = args(FfmpegH264Platform::WindowsSoftware, raw, streams);
+            assert_eq!(arg_value(&args, "-stats_enc_post:v:0"), Some("pipe:2"));
+            assert_eq!(
+                arg_value(&args, "-stats_enc_post_fmt:v:0"),
+                Some("videorc_picture_encoded={n}")
+            );
+        }
+        for (platform, video_output) in [
+            (FfmpegH264Platform::LinuxSoftware, raw),
+            (
+                FfmpegH264Platform::WindowsSoftware,
+                EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+            ),
+        ] {
+            let args = args(platform, video_output, false);
+            assert_eq!(arg_value(&args, "-stats_enc_post:v:0"), None, "{args:?}");
+        }
+        for platform in [
+            FfmpegH264Platform::Macos,
+            FfmpegH264Platform::WindowsHardware,
+        ] {
+            assert!(encoded_picture_stats_args(platform, false).is_empty());
+        }
+        assert!(encoded_picture_stats_args(FfmpegH264Platform::WindowsSoftware, true).is_empty());
     }
 
     /// A Stop that lands before FFmpeg proves its output (a quick Stop, or the
@@ -66427,6 +67206,7 @@ mod low_end_windows_recording_tests {
         };
         let state = |result: Option<PerformanceCheckResult>, stale: bool| PerformanceCheckState {
             last_run_not_recorded: None,
+            owed: None,
             running: false,
             result,
             stale,

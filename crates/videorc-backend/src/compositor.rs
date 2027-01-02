@@ -1332,8 +1332,14 @@ impl CompositorRuntime {
             return;
         }
         crate::live_background::runtime::sync(&mut self.live_background, spec, now);
-        if self.live_background.is_none() {
-            self.live_background_board.clear();
+        let background = self
+            .scene
+            .as_ref()
+            .and_then(|snapshot| snapshot.scene.as_ref())
+            .and_then(|scene| scene.background.as_ref());
+        match (self.live_background.as_mut(), background) {
+            (Some(runtime), Some(background)) => runtime.follow_room(background),
+            _ => self.live_background_board.clear(),
         }
     }
 
@@ -6177,7 +6183,11 @@ pub async fn stop_compositor(state: &AppState) -> CompositorStatus {
 /// WebSocket handlers have finished.
 pub async fn shutdown_compositor(state: &AppState) -> bool {
     let _lifecycle = state.compositor_lifecycle.lock().await;
-    stop_current_compositor(state).await
+    let stopped = stop_current_compositor(state).await;
+    // A room's FFmpeg ends with the app. A plain stop keeps it: it sleeps, and
+    // the next run (a recording's) goes on without a jump.
+    state.compositor.lock().await.live_background = None;
+    stopped
 }
 
 #[cfg(test)]
@@ -16543,6 +16553,8 @@ pub(crate) fn render_camera_overlay_bgra(
             .par_chunks_mut(row_len)
             .enumerate()
             .for_each(|(dest_y, row)| {
+                // The drawn pixels are one unbroken run; the rest stay clear.
+                let mut drawn: Option<Range<usize>> = None;
                 for dest_x in 0..overlay_width as usize {
                     if !mask_tester.allows(dest_x, dest_y) {
                         continue;
@@ -16553,12 +16565,15 @@ pub(crate) fn render_camera_overlay_bgra(
                         continue;
                     };
                     let (r, g, b, alpha) = read_source_rgba(&source, source_x, source_y);
-                    let (r, g, b) = camera_look_rgb(r, g, b, look);
                     let offset = dest_x * 4;
                     row[offset] = b;
                     row[offset + 1] = g;
                     row[offset + 2] = r;
                     row[offset + 3] = alpha;
+                    drawn.get_or_insert(offset..offset).end = offset + 4;
+                }
+                if let Some(drawn) = drawn {
+                    camera_look::grade_row::<2, 0>(&mut row[drawn], look);
                 }
             });
     });
@@ -17434,10 +17449,10 @@ fn blit_rgba_to_yuv420p(
     let draw_height = draw_bottom - draw_top;
     let plain = !masked && options.camera_look.is_neutral();
     let repeats_rows = (source.height as usize) * 2 <= draw_height;
-    // A screen that is not the canvas's size: nothing to decide per pixel, so
-    // its rows take the 1:1 copy's loops.
-    if plain
-        && !repeats_rows
+    // A screen that is not the canvas's size, or a camera with a look: nothing
+    // to decide per pixel, so its rows take the 1:1 copy's loops.
+    if !masked
+        && !(plain && repeats_rows)
         && let Some(luma_columns) = luma_columns.iter().copied().collect::<Option<Vec<_>>>()
         && let Some(chroma_columns) = chroma_columns.iter().copied().collect::<Option<Vec<_>>>()
     {
@@ -17451,6 +17466,7 @@ fn blit_rgba_to_yuv420p(
                 &fit,
                 (draw_left, draw_top, draw_right, draw_bottom),
                 (&luma_columns, &chroma_columns),
+                options.camera_look,
                 write_black,
             );
         });
@@ -17899,12 +17915,7 @@ fn blit_linear_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: b
                     &second[run],
                     tap.weight,
                 );
-                if !look.is_neutral() {
-                    for pixel in mixed[..length].as_chunks_mut::<4>().0 {
-                        (pixel[R], pixel[1], pixel[B]) =
-                            camera_look_rgb(pixel[R], pixel[1], pixel[B], look);
-                    }
-                }
+                camera_look::grade_row::<R, B>(&mut mixed[..length], look);
                 luma_row::<R, B, BLACK>(&mut y_row[left..right], &mixed[..length]);
                 // Chroma samples the even canvas coordinate. Where the drawn
                 // run starts on an odd one, that block's sample is outside it
@@ -17977,10 +17988,43 @@ fn mix_across(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
     mix_across_portable(output, texels, columns);
 }
 
+/// Four pixels at a time, by hand: every pixel reads its own two texels, so
+/// the compiler makes only slow, one-pixel code of the portable loop. That
+/// was most of what a scaled camera cost the CPU compositor (2026-12-27).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn mix_across_avx2(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
-    mix_across_portable(output, texels, columns);
+    use std::arch::x86_64::*;
+    debug_assert_eq!(output.len(), columns.len() * 4);
+    let (blocks, output_tail) = output.as_chunks_mut::<16>();
+    let (taps, taps_tail) = columns.as_chunks::<4>();
+    let texel = |index: u32| i32::from_ne_bytes(texels[index as usize]);
+    // The weight once for each of a pixel's four channels.
+    let weights = |tap: LinearTap| i64::from(tap.weight) * 0x0001_0001_0001_0001;
+    for (block, [a, b, c, d]) in blocks.iter_mut().zip(taps) {
+        let left = _mm256_cvtepu8_epi16(_mm_setr_epi32(
+            texel(a.first),
+            texel(b.first),
+            texel(c.first),
+            texel(d.first),
+        ));
+        let right = _mm256_cvtepu8_epi16(_mm_setr_epi32(
+            texel(a.second),
+            texel(b.second),
+            texel(c.second),
+            texel(d.second),
+        ));
+        let weight = _mm256_setr_epi64x(weights(*a), weights(*b), weights(*c), weights(*d));
+        let rest = _mm256_sub_epi16(_mm256_set1_epi16(256), weight);
+        // At most 255 x 256: the low 16 bits are the whole sum.
+        let mixed = _mm256_add_epi16(
+            _mm256_mullo_epi16(left, rest),
+            _mm256_mullo_epi16(right, weight),
+        );
+        // SAFETY: a block is 16 `u16`, the 32 bytes the store writes.
+        unsafe { _mm256_storeu_si256(block.as_mut_ptr().cast(), mixed) };
+    }
+    mix_across_portable(output_tail, texels, taps_tail);
 }
 
 #[inline(always)]
@@ -18021,6 +18065,8 @@ fn mix_down_portable(output: &mut [u8], first: &[u16], second: &[u16], weight: u
     }
 }
 
+#[path = "compositor_camera_look.rs"]
+mod camera_look;
 #[cfg(test)]
 #[path = "compositor_keyed_plane_reference.rs"]
 #[allow(dead_code)]
@@ -18665,9 +18711,11 @@ thread_local! {
     static RESIZED_ROW_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// A nearest-neighbour draw with no mask, key or camera look: each row's
-/// source pixels are gathered in order, then converted by the 1:1 copy's row
-/// loops. `columns` are the source columns of the drawn luma and chroma texels.
+/// A nearest-neighbour draw with no mask or key: each row's source pixels are
+/// gathered in order, take the camera look, and are converted by the 1:1 copy's
+/// row loops. `columns` are the source columns of the drawn luma and chroma
+/// texels.
+#[allow(clippy::too_many_arguments)]
 fn blit_resized_rgba_to_yuv420p(
     source: &RgbaSource<'_>,
     dest: &mut [u8],
@@ -18675,6 +18723,7 @@ fn blit_resized_rgba_to_yuv420p(
     fit: &SourceFit,
     draw: (usize, usize, usize, usize),
     columns: (&[u32], &[u32]),
+    look: crate::protocol::CameraLook,
     write_black: bool,
 ) {
     let blit = match (source.format, write_black) {
@@ -18683,7 +18732,7 @@ fn blit_resized_rgba_to_yuv420p(
         (SourcePixelFormat::Rgba, false) => blit_resized_ordered_to_yuv420p::<0, 2, false>,
         (SourcePixelFormat::Rgba, true) => blit_resized_ordered_to_yuv420p::<0, 2, true>,
     };
-    blit(source, dest, canvas, fit, draw, columns);
+    blit(source, dest, canvas, fit, draw, columns, look);
 }
 
 fn blit_resized_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: bool>(
@@ -18693,6 +18742,7 @@ fn blit_resized_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: 
     fit: &SourceFit,
     (draw_left, draw_top, draw_right, draw_bottom): (usize, usize, usize, usize),
     (luma_columns, chroma_columns): (&[u32], &[u32]),
+    look: crate::protocol::CameraLook,
 ) {
     let uv_width = canvas_width.div_ceil(2);
     let uv_height = canvas_height.div_ceil(2);
@@ -18709,6 +18759,12 @@ fn blit_resized_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: 
                 .0,
         )
     };
+    let gather = |row: &mut [u8], pixels: &[[u8; 4]], columns: &[u32]| {
+        for (pixel, column) in row.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
+            *pixel = pixels[*column as usize];
+        }
+        camera_look::grade_row::<R, B>(row, look);
+    };
     let (y_plane, chroma_planes) = dest.split_at_mut(canvas_width * canvas_height);
     let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
     rayon::join(
@@ -18722,11 +18778,7 @@ fn blit_resized_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: 
                         let Some(pixels) = source_row(draw_top + relative_y) else {
                             return;
                         };
-                        for (pixel, column) in
-                            gathered.as_chunks_mut::<4>().0.iter_mut().zip(luma_columns)
-                        {
-                            *pixel = pixels[*column as usize];
-                        }
+                        gather(gathered, pixels, luma_columns);
                         luma_row::<R, B, BLACK>(&mut row[draw_left..draw_right], gathered);
                     },
                 );
@@ -18738,24 +18790,30 @@ fn blit_resized_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: 
                 .enumerate()
                 .for_each_init(
                     // `chroma_row` reads the first of each pair.
-                    || vec![0_u8; chroma_columns.len() * 8],
-                    |gathered, (relative_y, (u_row, v_row))| {
+                    || {
+                        let count = chroma_columns.len();
+                        (vec![0_u8; count * 4], vec![0_u8; count * 8])
+                    },
+                    |(gathered, paired), (relative_y, (u_row, v_row))| {
                         let dest_y = ((uv_top + relative_y) * 2).min(draw_bottom - 1);
                         let Some(pixels) = source_row(dest_y) else {
                             return;
                         };
-                        for (pair, column) in gathered
-                            .as_chunks_mut::<8>()
-                            .0
-                            .iter_mut()
-                            .zip(chroma_columns)
-                        {
-                            pair[..4].copy_from_slice(&pixels[*column as usize]);
+                        let pairs = paired.as_chunks_mut::<8>().0.iter_mut();
+                        if look.is_neutral() {
+                            for (pair, column) in pairs.zip(chroma_columns) {
+                                pair[..4].copy_from_slice(&pixels[*column as usize]);
+                            }
+                        } else {
+                            gather(gathered, pixels, chroma_columns);
+                            for (pair, pixel) in pairs.zip(gathered.as_chunks::<4>().0) {
+                                pair[..4].copy_from_slice(pixel);
+                            }
                         }
                         chroma_row::<R, B, BLACK>(
                             &mut u_row[uv_left..uv_right],
                             &mut v_row[uv_left..uv_right],
-                            gathered,
+                            paired,
                         );
                     },
                 );
@@ -22273,6 +22331,7 @@ mod tests {
         (width, height): (usize, usize),
         fit: &SourceFit,
         mirror_x: bool,
+        look: crate::protocol::CameraLook,
         write_black: bool,
     ) {
         let cut = fit
@@ -22287,6 +22346,7 @@ mod tests {
             let source_y = map_source_row(y as u32, source, fit)?;
             let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
             if a >= 16 {
+                let [r, g, b] = camera_look_reference([r, g, b], look);
                 let (u, v) = rgb_to_uv(r, g, b);
                 Some((rgb_to_y(r, g, b), u, v))
             } else {
@@ -22332,6 +22392,10 @@ mod tests {
             ((41, 25), (30, 20), (-7, -3, 37, 27)),
             ((41, 25), (30, 20), (11, 9, 43, 29)),
             ((40, 24), (9, 40), (5, 3, 30, 20)),
+            // Its own size, and rows drawn twice: only a look brings these here.
+            ((40, 24), (40, 24), (0, 0, 40, 24)),
+            ((41, 25), (41, 25), (-6, 4, 41, 25)),
+            ((40, 24), (20, 12), (0, 0, 40, 24)),
         ];
         let mut resized = 0;
         for (index, ((canvas_w, canvas_h), (source_w, source_h), (x, y, width, height))) in
@@ -22355,11 +22419,22 @@ mod tests {
                 (SourcePixelFormat::Bgra, true),
                 (SourcePixelFormat::Rgba, true),
             ] {
-                for (crop, contain, mirror_x) in [
-                    (SceneCrop::none(), false, false),
-                    (SceneCrop::none(), true, false),
-                    (crop, false, true),
+                for (crop, contain, mirror_x, graded) in [
+                    (SceneCrop::none(), false, false, false),
+                    (SceneCrop::none(), true, false, false),
+                    (crop, false, true, false),
+                    (SceneCrop::none(), false, false, true),
+                    (crop, false, true, true),
                 ] {
+                    let camera_look = if graded {
+                        crate::protocol::CameraLook {
+                            brightness: 0.1,
+                            contrast: 1.24,
+                            saturation: 0.71,
+                        }
+                    } else {
+                        crate::protocol::CameraLook::default()
+                    };
                     let source = RgbaSource {
                         bytes: &pixels,
                         width: source_w,
@@ -22373,7 +22448,7 @@ mod tests {
                         mirror_x,
                         mask: SceneMask::None,
                         chroma_key: None,
-                        camera_look: crate::protocol::CameraLook::default(),
+                        camera_look,
                         linear: false,
                     };
                     let fit =
@@ -22390,6 +22465,7 @@ mod tests {
                         (w, h),
                         &fit,
                         mirror_x,
+                        camera_look,
                         needs_base,
                     );
                     let mut actual = before.clone();
@@ -22403,14 +22479,18 @@ mod tests {
                         needs_base,
                         options,
                     ));
+                    // Without a look these two have quicker loops of their own.
+                    let own_loops = !graded
+                        && (fit.uses_untransformed_blit(source_w, source_h, options)
+                            || source_h * 2 <= height.min(canvas_h));
                     assert_eq!(
                         RESIZED_ROW_DRAWS.get() - draws,
-                        u64::from(!odd_left),
-                        "case {index} contain {contain} mirror {mirror_x}"
+                        u64::from(!odd_left && !own_loops),
+                        "case {index} contain {contain} mirror {mirror_x} graded {graded}"
                     );
                     assert_eq!(
                         actual, expected,
-                        "case {index} {format:?} base {needs_base} contain {contain} mirror {mirror_x}"
+                        "case {index} {format:?} base {needs_base} contain {contain} mirror {mirror_x} graded {graded}"
                     );
                 }
             }
@@ -22437,10 +22517,7 @@ mod tests {
                 width,
                 height,
             };
-            // A look too small to see keeps a draw on the per-pixel loops. It
-            // costs more than they did without one, which nothing takes any
-            // more, so it is an upper bound on them and not the "before".
-            for (label, contrast) in [("row loops", 1.0), ("per pixel, with a look", 1.000_01)] {
+            for (label, contrast) in [("no look", 1.0), ("with a look", 1.24)] {
                 let options = SourceRenderOptions {
                     crop: SceneCrop::none(),
                     pan: (0.0, 0.0),
@@ -25285,6 +25362,69 @@ mod tests {
             255,
             "circle center must remain opaque"
         );
+
+        // A look changes what the circle drew and nothing outside it.
+        let look = crate::protocol::CameraLook {
+            brightness: 0.1,
+            contrast: 1.24,
+            saturation: 0.71,
+        };
+        let source = noisy_rgba(23, 23, 7);
+        let [plain, graded] = [crate::protocol::CameraLook::default(), look].map(|look| {
+            let mut overlay = Vec::new();
+            assert!(render_camera_overlay_bgra(
+                &source,
+                23,
+                23,
+                23,
+                23,
+                SceneCrop::none(),
+                false,
+                (0.0, 0.0),
+                false,
+                SceneMask::Circle,
+                look,
+                &mut overlay,
+            ));
+            overlay
+        });
+        let mut left_clear = 0;
+        for (index, (plain, graded)) in plain
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(graded.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let drawn = source_mask_allows(
+                SceneMask::Circle,
+                index % 23,
+                index / 23,
+                &source_fit(
+                    23,
+                    23,
+                    PixelRect {
+                        x: 0,
+                        y: 0,
+                        width: 23,
+                        height: 23,
+                    },
+                    false,
+                    SceneCrop::none(),
+                    (0.0, 0.0),
+                )
+                .unwrap(),
+            );
+            let expected = if drawn {
+                let [r, g, b] = camera_look_reference([plain[2], plain[1], plain[0]], look);
+                [b, g, r, plain[3]]
+            } else {
+                left_clear += 1;
+                [0; 4]
+            };
+            assert_eq!(*graded, expected, "pixel {index}");
+        }
+        assert!(left_clear > 50, "{left_clear}");
     }
 
     #[test]

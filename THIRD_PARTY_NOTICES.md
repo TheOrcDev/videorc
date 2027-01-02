@@ -67,7 +67,8 @@ by these authors, under the MIT License below.
   McEwan of Ashima Arts, https://github.com/ashima/webgl-noise.
   Copyright (C) 2011 by Ashima Arts (Simplex noise),
   Copyright (C) 2011-2016 by Stefan Gustavson (Classic noise and others)
-- **The hash without sine** in Ferrofluid and Ghost Fibers, by David Hoskins,
+- **The hash without sine** in Ferrofluid, Ghost Fibers and the rooms (Sea
+  Villa, Robot Room), by David Hoskins,
   https://www.shadertoy.com/view/4djSRW.
   Copyright (c)2014 David Hoskins.
 - **The ACES tone curve** in Beams, by Stephen Hill, from Baking Lab,

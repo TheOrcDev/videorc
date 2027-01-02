@@ -3,6 +3,7 @@
 //! is device-local. The kit owns every control and section.
 mod about;
 pub mod agent_tool_sets;
+mod ai_keys;
 pub mod connect_agent;
 mod general;
 mod obs;
@@ -200,6 +201,8 @@ pub struct SettingsScreen {
     /// The agent bridge as Settings last read it: the Agents section and the
     /// Connect dialog share this one answer (P1420).
     agent_bridge: Option<videorc_app_core::desktop::agent_bridge::BridgeInfo>,
+    /// Plan 285: a person's own AI keys. Hidden while they are switched off.
+    ai: gpui::Entity<ai_keys::AiKeysPage>,
 }
 
 impl SettingsScreen {
@@ -381,6 +384,15 @@ impl SettingsScreen {
             .filter(|output| output.status.success())
             .and_then(|output| String::from_utf8(output.stdout).ok())
             .map(|s| s.trim().to_string());
+        let ai = cx.new(|cx| {
+            ai_keys::AiKeysPage::new(
+                studio.clone(),
+                crate::app::ai_keys::Engine::new(backend.clone()),
+                runtime.clone(),
+                cx,
+            )
+        });
+        cx.observe(&ai, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
             studio,
             backend,
@@ -426,6 +438,7 @@ impl SettingsScreen {
             connect_agent: None,
             agent_tool_sets: None,
             agent_bridge: None,
+            ai,
         };
         this.apply_theme(cx);
         this.apply_shortcuts();
@@ -436,6 +449,12 @@ impl SettingsScreen {
     pub fn select(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.disarm_shortcut(cx);
         self.tab = tab;
+        // The hidden tab isn't remembered: it may be gone at the next start.
+        if tab == SettingsTab::Ai {
+            self.refresh(cx);
+            cx.notify();
+            return;
+        }
         // Reload before writing: other pages also own keys in ui-local.json.
         if UiLocal::in_dir(&self.local_dir)
             .set_settings_tab(tab.id())
@@ -456,6 +475,7 @@ impl SettingsScreen {
         if !self.studio.is_connected() {
             return;
         }
+        self.ai.update(cx, |ai, cx| ai.refresh(cx));
         if self.reading || self.busy {
             self.read_again = true;
             return;
@@ -694,18 +714,25 @@ impl Render for SettingsScreen {
         }
         self.flush_pair_dialog(window, cx);
         let t = theme::current(window, cx).theme();
-        let mut tabs = Tabs::new("settings-tabs").selected(self.tab.index());
-        for tab in view::TABS {
+        let own_keys = self.ai.read(cx).shown();
+        if self.tab == SettingsTab::Ai && !own_keys {
+            self.tab = SettingsTab::General;
+        }
+        let strip = view::tabs(own_keys);
+        let selected = strip.iter().position(|tab| *tab == self.tab).unwrap_or(0);
+        let mut tabs = Tabs::new("settings-tabs").selected(selected);
+        for tab in &strip {
             tabs = tabs.tab(tab.label());
         }
         let entity = cx.entity();
         let tabs = tabs.on_select(move |index, _, cx| {
-            entity.update(cx, |this, cx| this.select(view::TABS[index], cx))
+            entity.update(cx, |this, cx| this.select(strip[index], cx))
         });
         let body = match self.tab {
             SettingsTab::General => self.general(window, cx),
             SettingsTab::Permissions => self.permission_page(window, cx),
             SettingsTab::Remote => self.remote_page(window, cx),
+            SettingsTab::Ai => self.ai.update(cx, |ai, cx| ai.body(cx)),
             SettingsTab::About => self.about_page(window, cx),
             SettingsTab::Shortcuts => self.shortcuts_page(window, cx),
         };
@@ -753,6 +780,7 @@ impl Render for SettingsScreen {
             .child(self.pair_dialog(window, cx))
             .children(self.connect_agent.clone())
             .children(self.agent_tool_sets.clone())
+            .children(own_keys.then(|| self.ai.update(cx, |ai, cx| ai.dialogs(window, cx))))
             .child(self.obs_dialog(window, cx))
             .child(self.setup_dialog(window, cx))
     }

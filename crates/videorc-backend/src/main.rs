@@ -23,6 +23,8 @@ mod agent_room;
 mod agent_setup;
 mod agent_sidekick;
 mod agent_tools;
+mod ai_keys;
+mod ai_route;
 mod atomic_file;
 mod audience;
 mod audio;
@@ -247,6 +249,8 @@ mod overlay_layout;
     reason = "plan 260 S1.2: the cue frames and the card, chat and Sidekick painters switch on in S1.2c to S1.2e"
 )]
 mod overlay_raster;
+mod own_key_sidekick;
+mod own_key_text;
 mod panic_hook;
 mod performance_check;
 mod pipeline;
@@ -4909,6 +4913,16 @@ async fn prepare_x_native_live(
 }
 
 /// Plan 187: maps a Discord RPC outcome to the wire, refusals by their code.
+fn ai_keys_rpc<T: serde::Serialize>(
+    id: String,
+    result: Result<T, ai_keys::KeyError>,
+) -> ServerResponse {
+    match result {
+        Ok(value) => ServerResponse::ok(id, value),
+        Err(error) => ServerResponse::error(id, error.code, error.message),
+    }
+}
+
 fn discord_rpc<T: serde::Serialize>(
     id: String,
     result: Result<T, discord_announce::RpcError>,
@@ -5639,6 +5653,14 @@ const WEBSOCKET_MUTATION_MAX_EXECUTION_AGE: Duration = Duration::from_secs(10);
 const WEBSOCKET_LIVE_LAYOUT_MAX_EXECUTION_AGE: Duration = Duration::from_secs(30);
 const WEBSOCKET_FILE_MUTATION_MAX_EXECUTION_AGE: Duration = Duration::from_secs(30);
 const WEBSOCKET_PROVIDER_MUTATION_MAX_EXECUTION_AGE: Duration = Duration::from_secs(25);
+// A Health export answers by itself, with its slow part named, well inside its
+// contract (#3200). Past the contract the backend still restarts when nothing
+// is captured; while something is, `command_clock` leaves the export's time
+// out (`CommandWork::OwnFiles`, #3579).
+const _: () = assert!(
+    support_bundle::EXPORT_LIMITS.worst_case().as_secs() + 10
+        <= WEBSOCKET_PROVIDER_MUTATION_MAX_EXECUTION_AGE.as_secs()
+);
 const WEBSOCKET_MEDIA_MUTATION_MAX_EXECUTION_AGE: Duration = Duration::from_secs(9 * 60);
 const WEBSOCKET_PROBE_MUTATION_MAX_EXECUTION_AGE: Duration = Duration::from_secs(110);
 #[cfg(not(test))]
@@ -6631,10 +6653,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | LIVE_CONTROL_RECYCLE_SMOKE_BLOCK_METHOD
         | CAPTURE_RECOVERY_SMOKE_INJECT_METHOD
         | CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD
-        | "resource.capability.issue"
         | "resource.capability.revoke"
-        | "resource.capability.register_background"
-        | "resource.capability.register_thumbnail"
         | "account.auth.begin_intent"
         | "account.sign_out"
         | "cloud.marker.voice.configure"
@@ -6913,6 +6932,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         // of its own.
         | "discord.webhook.save"
         | "discord.webhook.sendTest"
+        | "ai.keys.check"
         | "platformAccounts.youtube.selectChannel" => Some(WebBound {
             max_execution_age: WEBSOCKET_WEB_BOUND_MAX_EXECUTION_AGE,
         }),
@@ -6936,7 +6956,12 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "sounds.import"
         // Plan 260 S1.5b: a picked image decoded, fitted and stored.
         | "scheduledThumbnail.import"
-        | "backgrounds.import" => Some(Mutation {
+        | "backgrounds.import"
+        // #3631: a check of one file. A disk too busy to answer for 10 s is
+        // not a wedged engine, and a check that ends late harms nothing.
+        | "resource.capability.issue"
+        | "resource.capability.register_background"
+        | "resource.capability.register_thumbnail" => Some(Mutation {
             max_execution_age: WEBSOCKET_FILE_MUTATION_MAX_EXECUTION_AGE,
         }),
 
@@ -7044,6 +7069,9 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "ui.settings.set"
         | "discord.announce.update"
         | "discord.webhook.remove"
+        | "ai.keys.set"
+        | "ai.keys.remove"
+        | "ai.keys.choose"
         | "streamReport.email.set"
         | "streamReport.history.set"
         | "streamReport.email.sendLast"
@@ -7134,6 +7162,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "cohost.community.person"
         | "ai.capabilities.get"
         | "ai.quota.get"
+        | "ai.keys.status"
         | "devices.list"
         | "sources.resolve_app_window"
         | "sources.app_previews"
@@ -7281,6 +7310,12 @@ fn websocket_method_work(method: &str) -> CommandWork {
         | "sounds.import"
         | "scheduledThumbnail.import"
         | "backgrounds.import"
+        // Checked, not written. Registering a background also hands it to a
+        // camera that waits for it, as `backgrounds.import` does at its end:
+        // a few values under that camera's own lock.
+        | "resource.capability.issue"
+        | "resource.capability.register_background"
+        | "resource.capability.register_thumbnail"
         | "cohost.avatar.keep"
         | "cohost.pet.import"
         | "cohost.pet.save"
@@ -7380,6 +7415,7 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         | "platformAccounts.youtube.selectChannel"
         | "discord.webhook.save"
         | "discord.webhook.sendTest"
+        | "ai.keys.check"
         // Plan 260 S1.5c: "Add to …" may wait on the `claude` CLI.
         | "agents.config.add"
         | COMMAND_LANE_SMOKE_BLOCK_METHOD => {
@@ -11943,6 +11979,21 @@ async fn handle_text_message(state: &AppState, text: &str) -> ServerResponse {
     handle_text_message_with_role(state, text, BackendRole::Admin).await
 }
 
+/// Runs a check of files beside the mutation workers (#3631): on a busy disk
+/// four of these held all four workers, and with them every other command.
+/// The command still waits for its answer, so the next one on its connection
+/// starts after it, as before.
+async fn check_files<T, Check>(state: &AppState, check: Check) -> Result<T>
+where
+    T: Send + 'static,
+    Check: FnOnce(&resource_authority::ResourceAuthority) -> Result<T> + Send + 'static,
+{
+    let authority = state.resource_authority.clone();
+    tokio::task::spawn_blocking(move || check(&authority))
+        .await
+        .unwrap_or_else(|error| Err(anyhow::anyhow!("File check worker failed: {error}")))
+}
+
 fn consume_resource_field(
     state: &AppState,
     object: &mut serde_json::Map<String, serde_json::Value>,
@@ -12036,10 +12087,11 @@ async fn import_scheduled_thumbnail(
     })
     .await
     .map_err(|error| anyhow::anyhow!("Thumbnail import worker failed: {error}"))??;
-    state
-        .resource_authority
-        .register_managed_thumbnail(&thumbnail.id, &path.to_string_lossy())?;
-    Ok(thumbnail)
+    check_files(state, move |files| {
+        files.register_managed_thumbnail(&thumbnail.id, &path.to_string_lossy())?;
+        Ok(thumbnail)
+    })
+    .await
 }
 
 /// Plan 260 S1.5b: copy into the managed folder and write the Assets tile,
@@ -12068,10 +12120,11 @@ pub(crate) async fn import_background_into_dir(
     .await
     .map_err(|error| anyhow::anyhow!("Background import worker failed: {error}"))??;
     let asset_path = directory.join(&imported.asset_file_name);
-    state
-        .resource_authority
-        .register_managed_background(&imported.id, &asset_path.to_string_lossy())?;
-    Ok(imported)
+    check_files(state, move |files| {
+        files.register_managed_background(&imported.id, &asset_path.to_string_lossy())?;
+        Ok(imported)
+    })
+    .await
 }
 
 async fn register_stored_scheduled_thumbnails(state: &AppState) {
@@ -12739,7 +12792,7 @@ async fn handle_text_message_with_role(
             match serde_json::from_value::<resource_authority::IssueResourceCapabilityParams>(
                 command.params,
             ) {
-                Ok(params) => match state.resource_authority.issue(params) {
+                Ok(params) => match check_files(state, |files| files.issue(params)).await {
                     Ok(capability) => ServerResponse::ok(command.id, capability),
                     Err(error) => ServerResponse::error(
                         command.id,
@@ -12766,10 +12819,14 @@ async fn handle_text_message_with_role(
             )
         }
         "resource.capability.register_thumbnail" => {
-            let result = state.resource_authority.register_managed_thumbnail(
-                command.params["assetId"].as_str().unwrap_or_default(),
-                command.params["path"].as_str().unwrap_or_default(),
-            );
+            let params = command.params;
+            let result = check_files(state, move |files| {
+                files.register_managed_thumbnail(
+                    params["assetId"].as_str().unwrap_or_default(),
+                    params["path"].as_str().unwrap_or_default(),
+                )
+            })
+            .await;
             match result {
                 Ok(()) => ServerResponse::ok(command.id, serde_json::json!({"registered":true})),
                 Err(error) => {
@@ -12782,15 +12839,19 @@ async fn handle_text_message_with_role(
                 .params
                 .get("assetId")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .to_string();
             let path = command
                 .params
                 .get("path")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            match state
-                .resource_authority
-                .register_managed_background(asset_id, path)
+                .unwrap_or_default()
+                .to_string();
+            let registered_id = asset_id.clone();
+            match check_files(state, move |files| {
+                files.register_managed_background(&registered_id, &path)
+            })
+            .await
             {
                 // Plan 264 C1: registering also hands the picture to a camera
                 // that armed without it (`resolve_managed_background_or_wait`).
@@ -14450,6 +14511,23 @@ async fn handle_text_message_with_role(
                 ServerResponse::error(command.id, "ai-capabilities-failed", error.to_string())
             }
         },
+        // Plan 285: a person's own AI keys. A key goes in through
+        // `ai.keys.set` and never comes back out, not even in an error.
+        "ai.keys.status" => ServerResponse::ok(command.id, state.ai_keys.status()),
+        "ai.keys.set" => ai_keys_rpc(command.id, state.ai_keys.set(command.params)),
+        "ai.keys.remove" => ai_keys_rpc(command.id, state.ai_keys.remove(command.params)),
+        "ai.keys.choose" => {
+            let chosen = state.ai_keys.choose(command.params, |choices| {
+                state
+                    .database
+                    .save_setting(ai_keys::CHOICES_SETTING, &choices)
+            });
+            if chosen.is_ok() {
+                cohost::stop_cohost_if_choice_changed(state).await;
+            }
+            ai_keys_rpc(command.id, chosen)
+        }
+        "ai.keys.check" => ai_keys_rpc(command.id, state.ai_keys.check(command.params).await),
         "ai.quota.get" => match get_ai_quota().await {
             Ok(quota) => ServerResponse::ok(command.id, quota),
             Err(error) => ServerResponse::error(command.id, "ai-quota-failed", error.to_string()),
@@ -22437,11 +22515,15 @@ async fn get_ai_quota() -> Result<protocol::AiQuotaStatus> {
 }
 
 async fn backend_health(state: &AppState, ffmpeg_path: &str) -> BackendHealth {
+    backend_health_with(state, ffmpeg_status(ffmpeg_path).await)
+}
+
+fn backend_health_with(state: &AppState, ffmpeg: ToolStatus) -> BackendHealth {
     BackendHealth {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
-        ffmpeg: ffmpeg_status(ffmpeg_path).await,
+        ffmpeg,
         database_path: state.database.path().display().to_string(),
         secret_store_backend: secrets::secret_store_backend_kind().to_string(),
     }
@@ -22512,55 +22594,203 @@ async fn export_support_bundle_for_state(
     params: support_bundle::SupportBundleExportParams,
     ffmpeg_path: &str,
 ) -> Result<support_bundle::SupportBundleExportResult> {
-    let sessions = state.database.list_sessions(20)?;
-    // Plan 215 A6: the account the app shows, against the store it reads.
-    let account = {
-        let session = state.account_session.lock().await;
-        support_bundle::SupportBundleAccount::from_state(
-            &account::current_account(session.as_ref()),
-            &account::session_state(),
-        )
+    let (probed, listed) = (ffmpeg_path.to_string(), ffmpeg_path.to_string());
+    export_support_bundle_from(
+        state,
+        params,
+        ffmpeg_path,
+        support_bundle::EXPORT_LIMITS,
+        async move { ffmpeg_status(&probed).await },
+        async move { devices::list_devices_shared(&listed).await },
+    )
+    .await
+}
+
+/// Reads every part of the bundle side by side, each under its own limit
+/// (#3200), and writes it with the parts that answered. A part that is stuck
+/// costs the bundle that part and is named in it; the export itself answers
+/// well inside the command's contract, past which the backend would restart
+/// if nothing is captured.
+async fn export_support_bundle_from(
+    state: &AppState,
+    params: support_bundle::SupportBundleExportParams,
+    ffmpeg_path: &str,
+    limits: support_bundle::ExportLimits,
+    ffmpeg: impl Future<Output = ToolStatus> + Send + 'static,
+    devices: impl Future<Output = protocol::DeviceList> + Send + 'static,
+) -> Result<support_bundle::SupportBundleExportResult> {
+    let parts = support_bundle::ExportSections::default();
+    let read = QuickParts {
+        parts: &parts,
+        limit: limits.quick,
+        state,
     };
-    let live_chat = support_bundle::SupportBundleLiveChat::from_snapshot(
-        &live_chat::current_status(state).await,
+    let (
+        account,
+        live_chat,
+        recording,
+        diagnostics,
+        last_audio_meter,
+        captured,
+        displays,
+        sessions,
+        performance_check,
+        metrics_journal,
+        machine,
+        ffmpeg,
+        devices,
+    ) = tokio::join!(
+        // Plan 215 A6: the account the app shows, against the store it reads.
+        // The store is read under the lock on purpose: read outside it, a
+        // sign-out in between would show as the two disagreeing. A store that
+        // is stuck keeps the lock until its read returns, even after this part
+        // was given up on.
+        read.quick("account", |state| async move {
+            let session = state.account_session.lock().await;
+            support_bundle::SupportBundleAccount::from_state(
+                &account::current_account(session.as_ref()),
+                &account::session_state(),
+            )
+        }),
+        read.quick("liveChat", |state| async move {
+            support_bundle::SupportBundleLiveChat::from_snapshot(
+                &live_chat::current_status(&state).await,
+            )
+        }),
+        read.quick("recording", |state| async move {
+            current_recording_status(&state).await
+        }),
+        read.quick("diagnostics", |state| async move {
+            current_diagnostics_stats(&state).await
+        }),
+        read.quick("lastAudioMeter", |state| async move {
+            state.last_audio_meter.lock().await.clone()
+        }),
+        read.quick("displays.captured", |state| async move {
+            support_bundle::SupportBundleCapturedDisplay::from_status(
+                &preview_screen::preview_screen_status(&state).await,
+            )
+        }),
+        read.quick("displays", |_| async { screen_capture::display_facts() }),
+        parts.read("sessions", limits.quick, {
+            let state = state.clone();
+            async move {
+                state
+                    .database
+                    .list_sessions(20)
+                    .inspect_err(|error| {
+                        // Into the backend's log, which this bundle carries:
+                        // it then says why its sessions are missing.
+                        state.emit_log(
+                            "warn",
+                            format!("[support-bundle] the sessions could not be read: {error:#}"),
+                        );
+                    })
+                    .ok()
+            }
+        }),
+        read.quick("performanceCheck", |state| async move {
+            performance_check::current_state(&state).await.result
+        }),
+        read.quick("metricsJournal", |_| async {
+            metrics_journal::support_bundle_lines()
+        }),
+        parts.read(
+            "machine",
+            limits.quick,
+            machine_facts::sample_within(limits.quick)
+        ),
+        parts.read("health.ffmpeg", limits.ffmpeg, async move {
+            let status = ffmpeg.await;
+            (!status.timed_out()).then_some(status)
+        }),
+        parts.read(
+            "devices",
+            limits.devices,
+            async move { Some(devices.await) }
+        ),
     );
-    support_bundle::export_support_bundle(support_bundle::SupportBundleExportInput {
+    let export_sections = parts.finish();
+    let summary = support_bundle::export_sections_summary(&export_sections);
+    let input = support_bundle::SupportBundleExportInput {
         output_directory: params.output_directory.map(PathBuf::from),
         app_version: params.app_version,
         renderer_diagnostics: params.renderer_diagnostics,
         database_path: state.database.path().clone(),
-        health: backend_health(state, ffmpeg_path).await,
-        devices: devices::list_devices(ffmpeg_path).await,
+        health: backend_health_with(
+            state,
+            ffmpeg.unwrap_or_else(|| ToolStatus {
+                path: ffmpeg_path.to_string(),
+                available: false,
+                version: None,
+                message: Some(protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string()),
+            }),
+        ),
+        devices: devices.unwrap_or_else(|| protocol::DeviceList {
+            devices: Vec::new(),
+            warnings: vec!["The device list was not read in time.".to_string()],
+        }),
         displays: support_bundle::SupportBundleDisplays {
-            displays: tokio::task::spawn_blocking(screen_capture::display_facts)
-                .await
-                .unwrap_or_default(),
-            captured: support_bundle::SupportBundleCapturedDisplay::from_status(
-                &preview_screen::preview_screen_status(state).await,
-            ),
+            displays: displays.unwrap_or_default(),
+            captured: captured.flatten(),
             capture_log: capture_log::global().lines(),
         },
-        last_audio_meter: state.last_audio_meter.lock().await.clone(),
+        last_audio_meter: last_audio_meter.flatten(),
         entitlements: entitlements::current_entitlements(),
-        recording: current_recording_status(state).await,
-        diagnostics: current_diagnostics_stats(state).await,
+        recording,
+        diagnostics,
         logs: state.recent_logs(200),
-        sessions,
-        performance_check: performance_check::current_state(state).await.result,
-        metrics_journal: metrics_journal::support_bundle_lines(),
+        sessions: sessions.unwrap_or_default(),
+        performance_check: performance_check.flatten(),
+        metrics_journal: metrics_journal.flatten(),
         account,
         live_chat,
-        machine: machine_facts::sample_within(Duration::from_secs(2)).await,
+        machine,
+        known_secrets: state.ai_keys.known_secrets(),
+        export_sections,
+    };
+    let writing = std::time::Instant::now();
+    let result = support_bundle::write_within(limits.write, move || {
+        support_bundle::export_support_bundle(input)
     })
+    .await;
+    tracing::info!(
+        "[support-bundle] export {}: {summary}; write {} ms",
+        if result.is_ok() { "written" } else { "failed" },
+        writing.elapsed().as_millis()
+    );
+    result
 }
 
+/// The parts of an export that answer at once unless something is stuck.
+struct QuickParts<'a> {
+    parts: &'a support_bundle::ExportSections,
+    limit: Duration,
+    state: &'a AppState,
+}
+
+impl QuickParts<'_> {
+    async fn quick<T, Fut>(
+        &self,
+        name: &'static str,
+        read: impl FnOnce(AppState) -> Fut + Send + 'static,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        let state = self.state.clone();
+        self.parts
+            .read(name, self.limit, async move { Some(read(state).await) })
+            .await
+    }
+}
+
+/// How long a health check waits for `ffmpeg -version`.
+const FFMPEG_STATUS_LIMIT: Duration = Duration::from_secs(4);
+
 async fn ffmpeg_status(ffmpeg_path: &str) -> ToolStatus {
-    ffmpeg_status_within(
-        ffmpeg_path,
-        Command::new(ffmpeg_path),
-        Duration::from_secs(4),
-    )
-    .await
+    ffmpeg_status_within(ffmpeg_path, Command::new(ffmpeg_path), FFMPEG_STATUS_LIMIT).await
 }
 
 async fn ffmpeg_status_within(
@@ -23797,6 +24027,69 @@ mod tests {
         assert!(!state.process_shutdown_requested());
         release.send(()).expect("the disk still holds it");
         disk.join().expect("the disk");
+    }
+
+    /// #3631: on a busy disk, checks of files held every mutation worker and
+    /// the engine restarted itself. One worker here, so one check is enough.
+    /// Also: the answer waits for the check, and a camera that armed before
+    /// its picture was registered has it by then.
+    fn a_waiting_file_check_leaves_its_worker_free(method: &str, kind: serde_json::Value) {
+        let folder = crate::test_temp_dir::TestTempDir::new("slow-file-check");
+        let file = folder.join("picture.png");
+        std::fs::write(&file, b"fixture").expect("a picture");
+        let mut params = kind;
+        params["path"] = json!(file.display().to_string());
+        let state = test_state();
+        let executor = WebSocketMutationExecutor::new(1).expect("one mutation worker");
+        let (adopted_tx, adopted) = std::sync::mpsc::channel();
+        let registered = state
+            .resource_authority
+            .resolve_managed_background_or_wait(
+                "slow-disk",
+                Box::new(move |_| {
+                    let _ = adopted_tx.send(());
+                }),
+            )
+            .expect("the camera waits for its picture");
+        assert!(registered.is_none());
+
+        let disk = state.resource_authority.hold_for_test();
+        let command = json!({ "id": method, "method": method, "params": params }).to_string();
+        let handler_state = state.clone();
+        let check =
+            executor.spawn(async move { handle_text_message(&handler_state, &command).await });
+        // Behind the check in the worker's queue.
+        let (free_tx, free) = std::sync::mpsc::channel();
+        executor.spawn(async move {
+            let _ = free_tx.send(());
+        });
+        free.recv_timeout(Duration::from_secs(5))
+            .expect("the check holds its worker while the disk is busy");
+        assert!(!check.is_finished(), "{method} answers after its check");
+
+        drop(disk);
+        let answer = executor.handle.block_on(check).expect("the command");
+        assert!(answer.ok, "{method}: {:?}", answer.error);
+        assert_eq!(
+            adopted.try_recv().is_ok(),
+            method == "resource.capability.register_background"
+        );
+    }
+
+    #[test]
+    fn issuing_a_capability_on_a_busy_disk_leaves_its_worker_free() {
+        a_waiting_file_check_leaves_its_worker_free(
+            "resource.capability.issue",
+            json!({ "kind": "input-file" }),
+        );
+    }
+
+    #[test]
+    fn registering_a_background_on_a_busy_disk_leaves_its_worker_free() {
+        a_waiting_file_check_leaves_its_worker_free(
+            "resource.capability.register_background",
+            json!({ "assetId": "slow-disk" }),
+        );
     }
 
     #[test]
@@ -26659,6 +26952,9 @@ mod tests {
             "sounds.import",
             "scheduledThumbnail.import",
             "backgrounds.import",
+            "resource.capability.issue",
+            "resource.capability.register_background",
+            "resource.capability.register_thumbnail",
             "sessions.delete",
             "sessions.delete.complete",
             "agents.config.add",
@@ -26826,6 +27122,7 @@ mod tests {
         assert_eq!(
             web_bound,
             [
+                "ai.keys.check",
                 "cloud.allowance.refresh",
                 "cloud.archive.availability",
                 "cloud.clips.cancel",
@@ -26897,6 +27194,7 @@ mod tests {
             );
         }
         for method in [
+            "ai.keys.check",
             "discord.webhook.save",
             "discord.webhook.sendTest",
             "platformAccounts.youtube.selectChannel",
@@ -32377,6 +32675,170 @@ mod tests {
                 .message
                 .contains("raw outputDirectory is not accepted")
         );
+    }
+
+    /// Exports with `devices` as the device list into a folder of its own, and
+    /// reads the bundle back. Only the parts a test makes hang reach a limit.
+    async fn support_bundle_with(
+        state: &AppState,
+        limits: support_bundle::ExportLimits,
+        devices: impl Future<Output = protocol::DeviceList> + Send + 'static,
+    ) -> serde_json::Value {
+        let directory = test_temp_dir::TestTempDir::new("export-limits");
+        let params = support_bundle::SupportBundleExportParams {
+            output_directory: Some(directory.display().to_string()),
+            ffmpeg_path: None,
+            app_version: None,
+            renderer_diagnostics: None,
+        };
+        let ffmpeg = async {
+            ToolStatus {
+                path: "ffmpeg".to_string(),
+                available: true,
+                version: Some("ffmpeg version test".to_string()),
+                message: None,
+            }
+        };
+        let result = timeout(
+            WEBSOCKET_PROVIDER_MUTATION_MAX_EXECUTION_AGE,
+            export_support_bundle_from(state, params, "ffmpeg", limits, ffmpeg, devices),
+        )
+        .await
+        .expect("the export answers inside its contract")
+        .expect("the export is written");
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn support_bundle_outcome(bundle: &serde_json::Value, name: &str) -> String {
+        bundle["exportSections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|section| section["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is timed"))["outcome"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    const PATIENT_EXPORT: support_bundle::ExportLimits = support_bundle::ExportLimits {
+        quick: Duration::from_secs(60),
+        ffmpeg: Duration::from_secs(60),
+        devices: Duration::from_secs(60),
+        write: Duration::from_secs(60),
+    };
+
+    /// #3200: a device list that never answers costs the bundle the device
+    /// list, not the backend.
+    #[tokio::test]
+    async fn support_bundle_export_survives_a_device_list_that_hangs() {
+        let limits = support_bundle::ExportLimits {
+            devices: Duration::from_millis(50),
+            ..PATIENT_EXPORT
+        };
+        let bundle = support_bundle_with(&test_state(), limits, std::future::pending()).await;
+
+        assert_eq!(support_bundle_outcome(&bundle, "devices"), "timed-out");
+        assert_eq!(bundle["devices"]["devices"], json!([]));
+        assert_eq!(
+            bundle["devices"]["warnings"],
+            json!(["The device list was not read in time."])
+        );
+        for name in [
+            "account",
+            "liveChat",
+            "recording",
+            "diagnostics",
+            "lastAudioMeter",
+            "displays",
+            "displays.captured",
+            "sessions",
+            "performanceCheck",
+            "metricsJournal",
+            "health.ffmpeg",
+        ] {
+            assert_eq!(support_bundle_outcome(&bundle, name), "done", "{name}");
+        }
+        assert_eq!(bundle["health"]["ffmpeg"]["available"], json!(true));
+        assert_eq!(bundle["recording"]["state"], json!("idle"));
+        assert!(bundle["account"]["signedIn"].is_boolean());
+        // Not asserted "done": one read of the machine runs at a time in a
+        // process, and another test may hold it.
+        support_bundle_outcome(&bundle, "machine");
+    }
+
+    /// The same on the kind of runtime the backend runs on, with a list that
+    /// blocks its thread in a native call instead of waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn support_bundle_export_survives_a_device_list_that_blocks_its_thread() {
+        let limits = support_bundle::ExportLimits {
+            devices: Duration::from_millis(50),
+            ..PATIENT_EXPORT
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = tokio::sync::oneshot::channel::<()>();
+        let devices = async move {
+            let _ = held.recv();
+            let _ = ended.send(());
+            no_devices()
+        };
+        let bundle = support_bundle_with(&test_state(), limits, devices).await;
+
+        assert_eq!(support_bundle_outcome(&bundle, "devices"), "timed-out");
+        assert_eq!(support_bundle_outcome(&bundle, "recording"), "done");
+        assert_eq!(bundle["recording"]["state"], json!("idle"));
+        drop(release);
+        timeout(Duration::from_secs(60), end)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A database that answers with an error costs the bundle its sessions.
+    #[tokio::test]
+    async fn support_bundle_export_survives_sessions_that_cannot_be_read() {
+        let state = test_state();
+        state
+            .database
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE sessions RENAME TO sessions_elsewhere")
+            .unwrap();
+        let bundle = support_bundle_with(&state, PATIENT_EXPORT, async { no_devices() }).await;
+
+        assert_eq!(support_bundle_outcome(&bundle, "sessions"), "not-read");
+        assert_eq!(bundle["sessions"], json!([]));
+        assert_eq!(support_bundle_outcome(&bundle, "devices"), "done");
+        // The bundle says why.
+        let logs = bundle["logs"].to_string();
+        assert!(
+            logs.contains("the sessions could not be read"),
+            "no reason in the bundle's log: {logs}"
+        );
+    }
+
+    fn no_devices() -> protocol::DeviceList {
+        protocol::DeviceList {
+            devices: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// #3200: neither does a lock that somebody never gives back.
+    #[tokio::test]
+    async fn support_bundle_export_survives_a_stuck_lock() {
+        let state = test_state();
+        let _stuck = state.account_session.lock().await;
+        let limits = support_bundle::ExportLimits {
+            quick: Duration::from_millis(200),
+            ..PATIENT_EXPORT
+        };
+        let bundle = support_bundle_with(&state, limits, async { no_devices() }).await;
+
+        assert_eq!(support_bundle_outcome(&bundle, "account"), "timed-out");
+        assert_eq!(bundle["account"], json!({ "notRead": true }));
+        assert_eq!(support_bundle_outcome(&bundle, "devices"), "done");
     }
 
     /// Plan 225 D12: Export… and Import… take main's single-use capabilities,

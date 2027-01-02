@@ -22,9 +22,9 @@ pub type Uniforms = [[f32; 4]; UNIFORM_VEC4_COUNT];
 pub const BASE_COLOR: [f32; 3] = [5.0 / 255.0, 5.0 / 255.0, 6.0 / 255.0];
 
 /// Catalogue order: the plan 190 five, the plan 194 five (N4), then Veils,
-/// Smoke, Topography, Dot Field, Pixel Valley and Rainy Window, then Canyon,
-/// Cloudbank and Frost.
-pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 19] = [
+/// Smoke, Topography, Dot Field, Pixel Valley and Rainy Window, then Canyon and
+/// Frost, then the rooms Sea Villa and Robot Room (`room.rs`).
+pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 20] = [
     LiveBackgroundId::Silk,
     LiveBackgroundId::SideRays,
     LiveBackgroundId::PlasmaWave,
@@ -42,8 +42,9 @@ pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 19] = [
     LiveBackgroundId::PixelValley,
     LiveBackgroundId::RainyWindow,
     LiveBackgroundId::Canyon,
-    LiveBackgroundId::Cloudbank,
     LiveBackgroundId::Frost,
+    LiveBackgroundId::SeaVilla,
+    LiveBackgroundId::RobotRoom,
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,8 +87,9 @@ pub fn css_id(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::PixelValley => "pixel-valley",
         LiveBackgroundId::RainyWindow => "rainy-window",
         LiveBackgroundId::Canyon => "canyon",
-        LiveBackgroundId::Cloudbank => "cloudbank",
         LiveBackgroundId::Frost => "frost",
+        LiveBackgroundId::SeaVilla => "sea-villa",
+        LiveBackgroundId::RobotRoom => "robot-room",
     }
 }
 
@@ -111,8 +113,9 @@ pub fn display_name(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::PixelValley => "Pixel Valley",
         LiveBackgroundId::RainyWindow => "Rainy Window",
         LiveBackgroundId::Canyon => "Canyon",
-        LiveBackgroundId::Cloudbank => "Cloudbank",
         LiveBackgroundId::Frost => "Frost",
+        LiveBackgroundId::SeaVilla => "Sea Villa",
+        LiveBackgroundId::RobotRoom => "Robot Room",
     }
 }
 
@@ -152,8 +155,9 @@ pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
             pixel_valley_looks(),
             rainy_window_looks(),
             canyon_looks(),
-            cloudbank_looks(),
             frost_looks(),
+            room_look("daylight", "Daylight"),
+            room_look("neon", "Neon"),
         ]
     });
     let index = ALL_LIVE_BACKGROUNDS
@@ -2061,30 +2065,6 @@ fn canyon_looks() -> Vec<LiveLook> {
     )]
 }
 
-// ---------------------------------------------------------------- Cloudbank
-
-fn cloudbank_looks() -> Vec<LiveLook> {
-    vec![looped(
-        Looped {
-            id: "storm-light",
-            name: "Storm Light",
-            period: 90.0,
-            still: 10.0,
-            seed: 3.0,
-            variant: [0.0; 2],
-            colors: &[
-                (0.0, "#1b2e42"),
-                (0.35, "#e6dcbe"),
-                (0.7, "#2f485c"),
-                (1.0, "#ffe3b2"),
-            ],
-        },
-        // The lightest place, the clouds' size and roughness; the sun, how
-        // much it stands behind, and the haze.
-        [[0.64, 0.13, 1.5, 0.35], [0.78, 0.12, 0.65, 0.49]],
-    )]
-}
-
 // ---------------------------------------------------------------- Frost
 
 fn frost_looks() -> Vec<LiveLook> {
@@ -2107,6 +2087,21 @@ fn frost_looks() -> Vec<LiveLook> {
         // Where the two drops fall; their size, strength, uneven edge and softness.
         [[0.88, 0.68, 0.60, 0.04], [0.18, 0.15, 0.5, 0.12]],
     )]
+}
+
+// ------------------------------------------------- Sea Villa and Robot Room
+
+/// A room's phase is its seconds; its places and lights come from its files
+/// (`room.rs`), so the look carries no numbers.
+fn room_look(id: &'static str, name: &'static str) -> Vec<LiveLook> {
+    vec![LiveLook {
+        id,
+        name,
+        rate: 1.0,
+        period: 0.0,
+        poster_phase: 0.0,
+        statics: [[0.0; 4]; STATIC_VEC4_COUNT],
+    }]
 }
 
 #[cfg(test)]
@@ -2308,7 +2303,6 @@ mod tests {
             LiveBackgroundId::PixelValley,
             LiveBackgroundId::RainyWindow,
             LiveBackgroundId::Canyon,
-            LiveBackgroundId::Cloudbank,
             LiveBackgroundId::Frost,
         ] {
             for look in looks(id) {

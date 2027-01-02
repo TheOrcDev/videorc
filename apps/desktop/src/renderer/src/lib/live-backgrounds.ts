@@ -14,7 +14,6 @@ import ditherAmber from '../assets/backgrounds/live-thumbs/live-dither-amber.web
 import ditherBlueprint from '../assets/backgrounds/live-thumbs/live-dither-blueprint.webp'
 import ditherClassic from '../assets/backgrounds/live-thumbs/live-dither-classic.webp'
 import canyonSandstone from '../assets/backgrounds/live-thumbs/live-canyon-sandstone.webp'
-import cloudbankStormLight from '../assets/backgrounds/live-thumbs/live-cloudbank-storm-light.webp'
 import frostBlueIce from '../assets/backgrounds/live-thumbs/live-frost-blue-ice.webp'
 import dotFieldDrumSkin from '../assets/backgrounds/live-thumbs/live-dot-field-drum-skin.webp'
 import dotFieldNightRelief from '../assets/backgrounds/live-thumbs/live-dot-field-night-relief.webp'
@@ -36,6 +35,8 @@ import plasmaWaveEmber from '../assets/backgrounds/live-thumbs/live-plasma-wave-
 import plasmaWaveGlacier from '../assets/backgrounds/live-thumbs/live-plasma-wave-glacier.webp'
 import plasmaWavePlasma from '../assets/backgrounds/live-thumbs/live-plasma-wave-plasma.webp'
 import rainyWindowEvening from '../assets/backgrounds/live-thumbs/live-rainy-window-evening.webp'
+import robotRoomNeon from '../assets/backgrounds/live-thumbs/live-robot-room-neon.webp'
+import seaVillaDaylight from '../assets/backgrounds/live-thumbs/live-sea-villa-daylight.webp'
 import sideRaysMoonlight from '../assets/backgrounds/live-thumbs/live-side-rays-moonlight.webp'
 import sideRaysSpotlight from '../assets/backgrounds/live-thumbs/live-side-rays-spotlight.webp'
 import sideRaysSunbeam from '../assets/backgrounds/live-thumbs/live-side-rays-sunbeam.webp'
@@ -60,6 +61,7 @@ import {
   type LiveBackgroundLook
 } from '../../../shared/live-background-catalog'
 import {
+  LIVE_BACKGROUND_ROOMS,
   livePosterAssetId,
   type LiveBackgroundId,
   type LiveBackgroundMotion
@@ -118,8 +120,9 @@ export const LIVE_BACKGROUND_THUMBNAILS: Readonly<Record<string, string>> = {
   'live-pixel-valley-dusk': pixelValleyDusk,
   'live-rainy-window-evening': rainyWindowEvening,
   'live-canyon-sandstone': canyonSandstone,
-  'live-cloudbank-storm-light': cloudbankStormLight,
-  'live-frost-blue-ice': frostBlueIce
+  'live-frost-blue-ice': frostBlueIce,
+  'live-sea-villa-daylight': seaVillaDaylight,
+  'live-robot-room-neon': robotRoomNeon
 }
 
 /**
@@ -158,6 +161,11 @@ export function liveBackgroundThumbnail(id: LiveBackgroundId, look: string): str
 export function liveBackgroundLabel(id: LiveBackgroundId, look: string): string {
   const { name, looks } = liveBackgroundEntry(id)
   return looks.length === 1 ? name : `${name} · ${liveBackgroundLook(id, look).name}`
+}
+
+/** Whether Motion is a choice: a room plays films, which have one speed. */
+export function liveBackgroundHasMotion(id: LiveBackgroundId): boolean {
+  return !LIVE_BACKGROUND_ROOMS.includes(id)
 }
 
 /** Motion (plan 190 D5): Calm, the default, is half the React Bits speed. */

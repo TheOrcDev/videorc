@@ -4,12 +4,14 @@
 //! fields from the same draft.
 //!
 //! Each field is the kit's `Field` (label, control, description, error),
-//! the title's counter at the end of its label line.
+//! the title's error and counter on its label line.
 
-use gpui::{AnyElement, App, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, ElementId, Entity, ScrollHandle, SharedString, Window, div, prelude::*, px,
+};
 use videorc_app_core::livestream::copy as page_copy;
 use videorc_app_core::livestream::details::Privacy;
-use videorc_kit::field::Field;
+use videorc_kit::field::{Field, FieldError};
 use videorc_kit::input::{Input, InputState};
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::tabular_nums::TabularNums;
@@ -27,9 +29,24 @@ pub struct Fields<'a> {
     pub title_error: Option<String>,
     pub description: &'a Entity<TextareaState>,
     pub description_error: Option<String>,
+    /// The pane the fields scroll in.
+    pub page: &'a ScrollHandle,
     /// Drawn only while a YouTube destination is on (privacy is YouTube's).
     pub privacy: Option<Privacy>,
     pub disabled: bool,
+}
+
+/// A stream description's box, the same wherever one is edited: eight rows to
+/// start with, as tall as its text up to sixteen, and a handle for more.
+pub fn description_box(
+    id: impl Into<ElementId>,
+    state: &Entity<TextareaState>,
+    page: &ScrollHandle,
+) -> Textarea {
+    Textarea::new(id, state)
+        .grow(8, 16)
+        .resizable(true)
+        .page(page)
 }
 
 type PrivacyChange = Box<dyn Fn(Privacy, &mut Window, &mut App)>;
@@ -79,18 +96,22 @@ pub fn broadcast_info_fields(
                 .disabled(fields.disabled)
                 .invalid(fields.title_error.is_some()),
         )
-        .when_some(fields.title_error, |field, error| field.error(error));
+        // Beside the label, not under the field: it shows as the title loses
+        // the focus, and a new line there moved the description away from
+        // under the press.
+        .when_some(fields.title_error, |field, error| {
+            field.label_after(FieldError::new(error))
+        });
 
     let description = Field::new(SharedString::from(format!("{id}-description-field")))
         .label(page_copy::DESCRIPTION)
         .child(
-            Textarea::new(
+            description_box(
                 SharedString::from(format!("{id}-description")),
                 fields.description,
+                fields.page,
             )
             .accessibility_label(page_copy::DESCRIPTION)
-            // `className="min-h-20"`.
-            .min_height(80.)
             .disabled(fields.disabled)
             .invalid(fields.description_error.is_some()),
         )

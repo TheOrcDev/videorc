@@ -23,6 +23,7 @@ use super::looks::{
     ALL_LIVE_BACKGROUNDS, BASE_COLOR, UNIFORM_VEC4_COUNT, css_id, display_name,
     ferrofluid_look_camera, ghost_fibers_instances, looks, poster_asset_id,
 };
+use super::room::room_name;
 use super::sizes::{
     BEAMS_FIELD_SCALE, BEAMS_MAX_FIELD_PIXELS, FERROFLUID_BOUND_CELL, FERROFLUID_CELL,
     PLASMA_MAX_LIGHT_PIXELS, SOFT_MAX_SHORT_SIDE, beams_field_size, dither_cell, dither_field_size,
@@ -74,7 +75,6 @@ fn size_cases() -> Value {
         LiveBackgroundId::PixelValley,
         LiveBackgroundId::RainyWindow,
         LiveBackgroundId::Canyon,
-        LiveBackgroundId::Cloudbank,
         LiveBackgroundId::Frost,
     ] {
         for output in outputs {
@@ -245,7 +245,8 @@ fn render() -> Value {
         "ferrofluidCell": FERROFLUID_CELL,
         "ferrofluidBoundCell": FERROFLUID_BOUND_CELL,
         "vertex": VERTEX,
-        "backgrounds": ALL_LIVE_BACKGROUNDS.iter().map(|id| json!({
+        // A room is a still and films (`room.rs`): Electron shows its poster.
+        "backgrounds": ALL_LIVE_BACKGROUNDS.iter().filter(|id| room_name(**id).is_none()).map(|id| json!({
             "id": css_id(*id),
             "maxShortSide": max_short_side(*id),
             "minHalfShortSide": min_half_short_side(*id),

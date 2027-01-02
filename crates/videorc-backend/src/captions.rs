@@ -3982,6 +3982,11 @@ pub(crate) async fn retire_buddy_speech(state: &AppState) {
     coordinator.speech_started_at = None;
 }
 
+#[cfg(test)]
+pub(crate) async fn buddy_speech_admitted_for_tests(state: &AppState) -> bool {
+    state.captions.lock().await.speech_admitted
+}
+
 pub(crate) async fn grant_buddy_speech(state: &AppState) {
     if state.process_shutdown_requested() {
         return;
@@ -4087,7 +4092,7 @@ pub(crate) async fn configure_marker_voice(
             "room-ownership-lost",
             "Turn listening off and on again after continuing this show here.",
         ))
-    } else if !crate::cohost::premium_entitled() {
+    } else if !crate::ai_route::plan_allows(state, crate::ai_route::AiFeature::SpokenMarkers) {
         Some(CohostListening::blocked(
             "premium-required",
             "Sidekick voice markers require Videorc Premium.",
@@ -4299,7 +4304,7 @@ async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointH
     let block = point_voice_block(
         settings.enabled,
         settings.consent,
-        crate::cohost::premium_entitled(),
+        crate::ai_route::plan_allows(state, crate::ai_route::AiFeature::PointByVoice),
         crate::account::stored_session_token().is_some(),
         crate::service_flags::buddy_voice_commands_enabled(state),
     )
@@ -4411,7 +4416,7 @@ fn point_audio_owned(
         && !coordinator.privacy_teardown_failed
         && session.source_valid()
         && !session.stop.load(Ordering::Acquire)
-        && crate::cohost::premium_entitled()
+        && crate::ai_route::plan_allows(&session.state, crate::ai_route::AiFeature::PointByVoice)
         && crate::account::stored_session_token().is_some()
         && crate::service_flags::buddy_voice_commands_enabled(&session.state)
 }
@@ -4810,7 +4815,7 @@ fn marker_audio_owned(
             .or_else(|| target.map(|target| target.session_id.as_str())),
     ) && session.source_valid()
         && !session.stop.load(Ordering::Acquire)
-        && crate::cohost::premium_entitled()
+        && crate::ai_route::plan_allows(&session.state, crate::ai_route::AiFeature::SpokenMarkers)
         && crate::account::stored_session_token().is_some()
         && crate::service_flags::buddy_voice_commands_enabled(&session.state)
 }
@@ -5851,6 +5856,17 @@ pub async fn stop_captions_for_sign_out(
     state: &AppState,
     clear_credentials: impl FnOnce(),
 ) -> CaptionsStatus {
+    stop_captions_for_sign_out_within(state, clear_credentials, CAPTION_PRIVATE_IO_DRAIN_TIMEOUT)
+        .await
+}
+
+/// [`stop_captions_for_sign_out`] with its own limit for private file writes:
+/// the tests of the order must not fail because the machine stood still.
+async fn stop_captions_for_sign_out_within(
+    state: &AppState,
+    clear_credentials: impl FnOnce(),
+    private_io_limit: std::time::Duration,
+) -> CaptionsStatus {
     let _sign_out = CAPTION_SIGN_OUT_SERIAL.lock().await;
     let (
         task,
@@ -5956,7 +5972,7 @@ pub async fn stop_captions_for_sign_out(
     // Any SRT writer which crossed the old generation must finish publication
     // or remove its identity-bound staging/output before credentials can be
     // cleared. This wait owns no general caption-control/coordinator lock.
-    let io_deadline = tokio::time::Instant::now() + CAPTION_PRIVATE_IO_DRAIN_TIMEOUT;
+    let io_deadline = tokio::time::Instant::now() + private_io_limit;
     let (publication_wait, frame_wait) = tokio::join!(
         tokio::time::timeout_at(io_deadline, artifact_publication.lock()),
         tokio::time::timeout_at(io_deadline, private_frame_io.lock()),
@@ -11904,6 +11920,11 @@ mod tests {
         assert!(render_caption_preview(long).await.is_err());
     }
 
+    /// Long enough for a machine that stands still for a while (a hosted
+    /// Windows run took 5.9 s for one of these tests, usually 0.05 s). They
+    /// test who goes first, not the 5 s limit.
+    const STALLED_MACHINE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     #[tokio::test]
     async fn blocked_srt_write_releases_caption_control_and_cannot_cross_sign_out_fence() {
         let _caption_test_guard = caption_lifecycle_test_lock().lock().await;
@@ -11948,9 +11969,11 @@ mod tests {
         let sign_out_cleared = credentials_cleared.clone();
         let sign_out_state = state.clone();
         let sign_out = tokio::spawn(async move {
-            stop_captions_for_sign_out(&sign_out_state, move || {
-                sign_out_cleared.store(true, Ordering::Release);
-            })
+            stop_captions_for_sign_out_within(
+                &sign_out_state,
+                move || sign_out_cleared.store(true, Ordering::Release),
+                STALLED_MACHINE_LIMIT,
+            )
             .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -12617,9 +12640,11 @@ mod tests {
         let sign_out_cleared = credentials_cleared.clone();
         let sign_out_state = state.clone();
         let sign_out = tokio::spawn(async move {
-            stop_captions_for_sign_out(&sign_out_state, move || {
-                sign_out_cleared.store(true, Ordering::Release);
-            })
+            stop_captions_for_sign_out_within(
+                &sign_out_state,
+                move || sign_out_cleared.store(true, Ordering::Release),
+                STALLED_MACHINE_LIMIT,
+            )
             .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(3), async {

@@ -576,7 +576,7 @@ mod tests {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Start-Sleep -Seconds 30",
+                "Start-Sleep -Seconds 120",
             ]);
             command
         }
@@ -584,7 +584,7 @@ mod tests {
         #[cfg(not(target_os = "windows"))]
         {
             let mut command = tokio::process::Command::new("sh");
-            command.args(["-c", "exec sleep 30", "videorc-duration-probe-test"]);
+            command.args(["-c", "exec sleep 120", "videorc-duration-probe-test"]);
             command
         }
     }
@@ -614,7 +614,10 @@ mod tests {
 
         let pid = spawned_pid.load(std::sync::atomic::Ordering::Acquire);
         assert_ne!(pid, 0, "duration probe should expose its spawned child pid");
-        let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        // Windows only asks for the end here and finishes it by itself; on a
+        // busy runner that once took more than 2 s. The child would run for
+        // 120 s, so one that nobody ended still fails this.
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if !crate::process_job::process_is_running(pid).expect("probe child liveness") {
                     return true;

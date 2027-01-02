@@ -15,19 +15,19 @@ use videorc_app_core::livestream::details::{
     self, MetadataDraft, Privacy, TargetDraft, Validation,
 };
 use videorc_kit::collapsible::Collapsible;
-use videorc_kit::field::Field;
+use videorc_kit::field::{Field, FieldError};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::select::Select;
 use videorc_kit::settings_row::SettingsRow;
 use videorc_kit::switch::Switch;
-use videorc_kit::textarea::{Textarea, TextareaState};
+use videorc_kit::textarea::TextareaState;
 use videorc_kit::theme::{TypeScale, hsla};
 use videorc_kit::tokens::{Theme, radius, text};
 
 use super::DestinationsPanel;
-use crate::screens::broadcast_fields::{privacy_from_value, privacy_value};
+use crate::screens::broadcast_fields::{description_box, privacy_from_value, privacy_value};
 
 /// A destination's own title (and YouTube's description) boxes.
 pub(super) struct OverrideInputs {
@@ -347,7 +347,7 @@ impl DestinationsPanel {
                 .invalid(title_issue.is_some()),
             );
             if let Some(issue) = title_issue {
-                field = field.error(issue);
+                field = field.label_after(FieldError::new(issue));
             }
             if let Some(note) = title_description(&platform) {
                 field = field.description(note);
@@ -371,10 +371,13 @@ impl DestinationsPanel {
                     Field::new("youtube-metadata-description-field")
                         .label(page_copy::DESCRIPTION)
                         .child(
-                            Textarea::new("youtube-metadata-description", &description)
-                                .accessibility_label(format!("{label} {}", page_copy::DESCRIPTION))
-                                .min_height(80.)
-                                .disabled(disabled),
+                            description_box(
+                                "youtube-metadata-description",
+                                &description,
+                                &self.setup_scroll,
+                            )
+                            .accessibility_label(format!("{label} {}", page_copy::DESCRIPTION))
+                            .disabled(disabled),
                         ),
                 );
                 let mut privacy = SegmentedControl::new("youtube-metadata-privacy")
