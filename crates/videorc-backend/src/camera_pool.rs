@@ -4656,6 +4656,7 @@ mod tests {
         let state = third_camera_without_room("test-refuse-usb-full").await;
         let main = test_camera_generation(&entry(&state, 1)).await;
         let before = test_camera_generation(&entry(&state, 2)).await;
+        let refused = crate::preview_camera::test_start_generation(&entry(&state, 3)).await;
 
         put_in_scene(&state, 2, &[1, 3]).await;
         let mut after = before;
@@ -4674,6 +4675,13 @@ mod tests {
         // The scene still shows camera 3, and the keeper leaves camera 2 alone.
         tokio::time::sleep(KEEPER_TICK * 4).await;
         assert!(no_room(&cameras_status(&state).await, 3));
+        // A second start of camera 3 would get in the way of camera 2 coming
+        // back, which then stayed closed.
+        assert_eq!(
+            crate::preview_camera::test_start_generation(&entry(&state, 3)).await,
+            refused + 1,
+            "one start for the scene"
+        );
         assert_eq!(test_camera_generation(&entry(&state, 2)).await, after);
         assert_eq!(test_camera_generation(&entry(&state, 1)).await, main);
         assert!(state.cameras.lock().holds_no_port());

@@ -1,5 +1,15 @@
 # Implementation Plans
 
+- 2026-12-28: [Plan 285](285-bring-your-own-key.md), the owner's ask (W282):
+  bring your own key. BUILDING, switched off. People paste a key from an AI
+  company they already pay, and live captions and Sidekick run on it, free and
+  straight from their computer. Main companies: Vercel AI Gateway (one key does
+  both) and Neon AI Gateway (Sidekick only: it has no speech, so captions need a
+  second key, Deepgram first). On `main` behind the hidden switch
+  `VIDEORC_BYOK=1`: the key store, the Settings page, and Sidekick reading chat on
+  a Neon key. Captions and Vercel wait for a try with real keys (S0). Captions and
+  Sidekick are released together. Point by voice on an own key follows with its
+  own test. No models on the person's own computer.
 - 2026-12-22: [Plan 283](283-blind-spots.md), the owner's pick (W71, round 3
   ideas Q443): **Blind spots**. While recording or streaming a screen (or a
   single window on macOS), Videorc draws a quiet, click-through outline on
@@ -183,9 +193,10 @@
   The display fixture (S2.3) and S3 are TODO. Startup, event volume and
   Library scrolling reuse [Plan 261](261-make-the-app-100x-faster.md) S5, S4
   and S7, remeasured on Windows. Three plans hang off it:
-  - [Plan 271](271-windows-preview-pacing.md): the 30 ms readback pace keeps
-    900 of 1,800 copies at 30 fps with ±4 ms jitter. S1 done (pinned by
-    tests); S2-S4 TODO.
+  - [Plan 271](271-windows-preview-pacing.md): the 30 ms readback pace
+    lost Preview pictures whenever a compose was 4 ms late. Seen in real
+    takes on one PC (2026-12-31) and replaced by a 30 fps schedule. An
+    Iris Xe retest and the app's own render count are TODO.
   - [Plan 272](272-static-preview.md): stop recomposing an unchanged Windows
     preview, as Plan 261 S2 already does on macOS. Built for scenes with no
     camera, screen or window: 14.2% to 3.4% of a core. A live screen costs

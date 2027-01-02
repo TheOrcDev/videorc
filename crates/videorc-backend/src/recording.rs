@@ -2520,14 +2520,16 @@ impl WindowsD3d11RecoveryPhase {
     fn complete(
         &mut self,
         failed_generation: u64,
+        first_try_generation: u64,
         recovered_generation: u64,
     ) -> Result<(), String> {
-        if recovered_generation != failed_generation.saturating_add(1) {
+        if let Err(error) = crate::windows_d3d11_session::recovered_generation_follows(
+            failed_generation,
+            first_try_generation,
+            recovered_generation,
+        ) {
             *self = Self::Terminal;
-            return Err(format!(
-                "D3D11 recovery expected generation {}, received {recovered_generation}",
-                failed_generation.saturating_add(1)
-            ));
+            return Err(error);
         }
         match *self {
             Self::Recovering {
@@ -18212,7 +18214,7 @@ fn windows_legacy_screen_output(screen: WindowsScreenId) -> Result<u32> {
                 ?error,
                 "Refusing Windows legacy ddagrab start because the chosen monitor is missing or on a non-default adapter"
             );
-            anyhow!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+            anyhow!(error.message())
         })
 }
 
@@ -24803,14 +24805,18 @@ async fn recover_windows_d3d11_session(
             ));
         }
     };
-    let recovered_generation = pump.snapshot().generation;
-    if recovered_generation != failed_generation.saturating_add(1) {
+    let (first_try_generation, recovered_generation) = {
+        let snapshot = pump.snapshot();
+        (snapshot.first_try_generation, snapshot.generation)
+    };
+    if let Err(error) = crate::windows_d3d11_session::recovered_generation_follows(
+        failed_generation,
+        first_try_generation,
+        recovered_generation,
+    ) {
         drop(pump);
         fail_windows_d3d11_recovery(state, session_id).await;
-        return Err(format!(
-            "D3D11 recovery expected generation {}, received {recovered_generation}",
-            failed_generation.saturating_add(1)
-        ));
+        return Err(error);
     }
     let startup_fallback = match validate_windows_d3d11_startup_evidence(
         recovery.mode,
@@ -24918,7 +24924,11 @@ async fn recover_windows_d3d11_session(
                 .as_mut()
                 .expect("recovery context was validated before restart")
                 .phase
-                .complete(failed_generation, recovered_generation)?;
+                .complete(
+                    failed_generation,
+                    first_try_generation,
+                    recovered_generation,
+                )?;
             active.windows_d3d11_media = pump.take();
             Ok(std::mem::replace(
                 &mut active.windows_d3d11_preview_compositor_suspension,
@@ -39550,6 +39560,12 @@ mod tests {
     #[ignore = "spawns ffmpeg; run on recording-studio hosts"]
     async fn quick_sync_probe_shape_opens_its_tee_output_on_a_real_ffmpeg() {
         let ffmpeg = crate::ffmpeg::default_ffmpeg_path();
+        let Some(encoder) = crate::repair::probe_repair_encoder(&ffmpeg) else {
+            crate::ffmpeg::for_tests::skip(
+                "quick_sync_probe_shape_opens_its_tee_output_on_a_real_ffmpeg: FFmpeg has no H.264 encoder",
+            );
+            return;
+        };
         let video = VideoSettings {
             width: 320,
             height: 180,
@@ -39561,7 +39577,24 @@ mod tests {
             .position(|arg| arg == "-c:v")
             .expect("probe names its encoder")
             + 1;
-        args[codec] = "libopenh264".to_string();
+        args[codec] = encoder.ffmpeg_name().to_string();
+        if encoder == crate::repair::RepairVideoEncoder::H264VideoToolbox {
+            // Strip QSV-only options and allow software VideoToolbox on headless VMs.
+            for flag in ["-preset", "-async_depth"] {
+                if let Some(pos) = args.iter().position(|arg| arg == flag) {
+                    args.drain(pos..pos + 2);
+                }
+            }
+            let after_codec = args
+                .iter()
+                .position(|arg| arg == "-c:v")
+                .expect("probe names its encoder")
+                + 2;
+            args.splice(
+                after_codec..after_codec,
+                ["-allow_sw".to_string(), "1".to_string()],
+            );
+        }
         if let Some(pix_fmt) = args.iter().position(|arg| arg == "-pix_fmt") {
             args[pix_fmt + 1] = "yuv420p".to_string();
         }
@@ -54552,7 +54585,7 @@ mod tests {
                 failed_generation: 7
             }
         );
-        phase.complete(7, 8).unwrap();
+        phase.complete(7, 8, 8).unwrap();
         assert_eq!(
             phase,
             WindowsD3d11RecoveryPhase::Recovered { generation: 8 }
@@ -54571,7 +54604,7 @@ mod tests {
         assert_eq!(phase, WindowsD3d11RecoveryPhase::Armed { generation: 12 });
 
         phase.begin(12).unwrap();
-        let skipped = phase.complete(12, 14).unwrap_err();
+        let skipped = phase.complete(12, 14, 14).unwrap_err();
         assert!(skipped.contains("expected generation 13"), "{skipped}");
         assert_eq!(phase, WindowsD3d11RecoveryPhase::Terminal);
 

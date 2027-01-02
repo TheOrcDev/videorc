@@ -1664,9 +1664,10 @@ export function buildWindowsLocalGateSteps({
         VIDEORC_SMOKE_FFMPEG_PATH: packagedFfmpeg,
         VIDEORC_SMOKE_FFPROBE_PATH: packagedFfprobe,
         VIDEORC_SMOKE_TIMEOUT_MS: '180000',
-        VIDEORC_NATIVE_PREVIEW_RECORDING_MS: '8000',
-        VIDEORC_NATIVE_PREVIEW_WARMUP_MS: '2000',
-        VIDEORC_NATIVE_PREVIEW_MEASUREMENT_MS: '4000',
+        // The engine gives no encoder speed in a take's first ~6 s (#3049), so measure after them.
+        VIDEORC_NATIVE_PREVIEW_RECORDING_MS: '12000',
+        VIDEORC_NATIVE_PREVIEW_WARMUP_MS: '6000',
+        VIDEORC_NATIVE_PREVIEW_MEASUREMENT_MS: '5000',
         VIDEORC_EXPECT_NATIVE_METAL_PREVIEW: '0',
         VIDEORC_NATIVE_PREVIEW_EXERCISE_PROOF_POLLING: '0',
         VIDEORC_ENCODER_BRIDGE_VIDEO_OUTPUT: 'windows-media-foundation-h264-mpegts'
