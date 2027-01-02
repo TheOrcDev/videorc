@@ -1306,7 +1306,8 @@ fn ask_for_a_picture<T>(
         if answer.is_some() || left.is_zero() {
             return answer;
         }
-        pause(left.min(ASK_AGAIN_AFTER));
+        // The ask may have taken a while itself.
+        pause(wait.saturating_sub(waited()).min(ASK_AGAIN_AFTER));
     }
 }
 
@@ -2416,13 +2417,24 @@ mod tests {
     /// What `ask_for_a_picture` did with `wait` when a picture arrives after
     /// `arrives`: its answer, and when it asked.
     fn asked(wait: Duration, arrives: Duration) -> (Option<Duration>, Vec<Duration>) {
+        asked_slowly(wait, arrives, Duration::ZERO)
+    }
+
+    /// As [`asked`], when each ask itself takes `ask_takes`.
+    fn asked_slowly(
+        wait: Duration,
+        arrives: Duration,
+        ask_takes: Duration,
+    ) -> (Option<Duration>, Vec<Duration>) {
         let clock = std::cell::Cell::new(Duration::ZERO);
         let mut asks = Vec::new();
         let answer = ask_for_a_picture(
             wait,
             || {
-                asks.push(clock.get());
-                (clock.get() >= arrives).then(|| clock.get())
+                let asked_at = clock.get();
+                asks.push(asked_at);
+                clock.set(asked_at + ask_takes);
+                (asked_at >= arrives).then_some(asked_at)
             },
             || clock.get(),
             |pause| clock.set(clock.get() + pause),
@@ -2453,6 +2465,17 @@ mod tests {
         assert_eq!(asks.last(), Some(&wait), "one last ask as the wait ends");
         assert_eq!(asks.len(), 10);
         assert_eq!(asked(Duration::ZERO, Duration::MAX).1, [Duration::ZERO]);
+
+        // A slow ask, as when another thread has the device, counts as wait:
+        // after one that ends past the wait, the last comes at once.
+        for ask_takes_us in (50..=1_000).step_by(50) {
+            let ask_takes = Duration::from_micros(ask_takes_us);
+            let (_, asks) = asked_slowly(wait, Duration::MAX, ask_takes);
+            let [.., before, last] = asks[..] else {
+                panic!("one ask only: {asks:?}");
+            };
+            assert_eq!(last, wait.max(before + ask_takes), "{ask_takes:?}");
+        }
     }
 
     fn adapter() -> DxgiAdapterLuid {
