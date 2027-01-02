@@ -1,0 +1,245 @@
+# Never merged: UNSIGNED builds of this commit open an older profile on hosted machines, before the long runs.
+name: Check 0.40.7 profile, unsigned builds
+on:
+  push:
+    branches: [check/0407-profile-unsigned]
+permissions:
+  contents: read
+jobs:
+  mac-build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/cache/restore@v4
+        with:
+          path: vendor/ffmpeg/current
+          key: macos-ffmpeg-${{ runner.arch }}-${{ hashFiles('scripts/build-ffmpeg-macos.sh', 'scripts/build-openssl-macos.sh', 'scripts/patches/avfoundation-capture-clock.patch', 'scripts/lib/macos-minos.mjs') }}
+      - name: Build
+        run: |
+          pnpm build:gpui:macos:release
+          v=$(node -p "require('./apps/desktop/package.json').version")
+          pnpm package:gpui:macos -- --binaries target/release --out "$RUNNER_TEMP/pkg" --version "$v"
+          codesign --force --deep --sign - "$RUNNER_TEMP/pkg/Videorc.app"; codesign --verify --strict --deep "$RUNNER_TEMP/pkg/Videorc.app"
+          mkdir "$RUNNER_TEMP/dmg" up; mv "$RUNNER_TEMP/pkg/Videorc.app" "$RUNNER_TEMP/dmg/"
+          hdiutil create -quiet -volname Videorc -srcfolder "$RUNNER_TEMP/dmg" -format UDZO up/new.dmg; ls -l up
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pre-mac-app
+          path: up/new.dmg
+          if-no-files-found: error
+          retention-days: 2
+  mac-profile:
+    needs: mac-build
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: pre-mac-app
+          path: dl
+      - name: Files
+        run: |
+          set -euo pipefail; . scripts/check-0407-profile/env-mac; D="$RUNNER_TEMP/in"; mkdir -p "$D/kit"
+          asset() { gh api "repos/$R/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$1\")|.assets[]|select(.name|endswith(\"$2\"))|.id"; }
+          fetch() { gh api -H 'Accept: application/octet-stream' "repos/$R/releases/assets/$1" > "$2"; }
+          fetch "$(asset "$KIT" kit2-mac.tar.gz)" "$D/kit.tgz"; echo "086dd0a0844576ca6863dc521b68c8e2fd7185ae49a910f4f3ccb7e4791e5cf8  $D/kit.tgz" | shasum -a 256 -c - >/dev/null; tar -xzf "$D/kit.tgz" -C "$D/kit"
+          gh release download v0.40.6 -R "$R" -p Videorc-0.40.6-mac-arm64.dmg -O "$D/old.dmg"; echo "1699abb63187f3d12637440dd9527f60570afefede44234c665f0f03dd5bfae9  $D/old.dmg" | shasum -a 256 -c - >/dev/null
+          NEW="$D/new.dmg"; cp dl/new.dmg "$NEW"
+          echo "NEW=$NEW" >> "$GITHUB_ENV"; echo "files ok"
+      - name: Steps
+        run: /bin/zsh "$RUNNER_TEMP/in/kit/run.sh" "$RUNNER_TEMP/in/old.dmg" "$NEW" 2>/dev/null
+      - name: Details, back into the private draft
+        if: always()
+        run: |
+          . scripts/check-0407-profile/env-mac; [ -e "$RUNNER_TEMP/prof/detail.tgz" ] || exit 0
+          cp "$RUNNER_TEMP/prof/detail.tgz" "detail-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz"
+          id=$(gh api "repos/$R/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$KIT\")|.id")
+          curl -sf -o /dev/null -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/gzip' --data-binary "@detail-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz" "https://uploads.github.com/repos/$R/releases/$id/assets?name=detail-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz" && echo "details kept"
+  win-build:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Cache capture FFmpeg sources
+        # Same pin-keyed cache as windows.yml; the SHA-256 pin is still checked
+        # after restore.
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            vendor/ffmpeg/_src
+            vendor/ffmpeg/_build/windows-download.zip
+          key: windows-ffmpeg-capture-src-${{ hashFiles('vendor/ffmpeg/windows-capture-pin.json', 'vendor/ffmpeg/windows-pin.json') }}
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default 1.100.1
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97
+        with:
+          shared-key: gpui-windows-runner
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          cache-on-failure: true
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
+        with:
+          version: 11.0.9
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.6.0
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Set up minimal Windows capture-worker toolchain
+        id: capture-msys2
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make diffutils patch curl tar xz
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-nasm
+
+      - name: Fetch pinned FFmpeg and build the capture worker
+        id: ffmpeg
+        shell: pwsh
+        env:
+          VIDEORC_MSYS2_ROOT: ${{ steps.capture-msys2.outputs.msys2-location }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $records = Join-Path $env:RUNNER_TEMP 'gpui-windows-records'
+          New-Item -ItemType Directory -Force -Path $records | Out-Null
+          "RECORDS=$records" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          pnpm ffmpeg:fetch:windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm ffmpeg:build:capture:windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # --- release build, unsigned installer, silent install ------------------
+
+      - name: Release build of the backend, MCP bridge, WER helper and GPUI app
+        id: release-build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The backend with the talk show's room (windows-room, gaps B4): the
+          # GPUI app hosts guests through it. The static CRT libwebrtc needs
+          # comes from .cargo/config.toml (W199); package:gpui:windows checks
+          # the staged backend answers backendRoom true.
+          pnpm package:backend:gpui:windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked -p videorc-app --bin Videorc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Make sure NSIS (makensis) is available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            (Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
+            (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+          if (-not $candidates) {
+            Write-Host 'makensis not on this image; installing NSIS with Chocolatey.'
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $makensis = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
+            (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
+          ) + @($candidates) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $makensis) { throw 'makensis.exe is still missing after the NSIS install.' }
+          & $makensis /VERSION
+          "MAKENSIS=$makensis" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Package the unsigned GPUI NSIS installer
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm package:gpui:windows -- --makensis "$env:MAKENSIS"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = @(Get-ChildItem -LiteralPath 'target/gpui-package/windows' -File -Filter 'Videorc-*-win-x64.exe')
+          if ($installer.Count -ne 1) { throw "Expected one GPUI installer, found $($installer.Count)." }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer[0].FullName
+          Write-Host "Installer $($installer[0].Name): $($installer[0].Length) bytes, Authenticode $($signature.Status) (unsigned by design)."
+          "installer=$($installer[0].FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pre-win-app
+          path: target/gpui-package/windows/Videorc-*-win-x64.exe
+          if-no-files-found: error
+          retention-days: 2
+  win-profile:
+    needs: win-build
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: pre-win-app
+          path: dl
+      - name: Files
+        shell: bash
+        run: |
+          set -euo pipefail; . scripts/check-0407-profile/env-win; D="$(cygpath -u "$RUNNER_TEMP")/in"; mkdir -p "$D/new"
+          id=$(gh api "repos/$R/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$KIT\")|.assets[]|select(.name==\"kit2-win.zip\")|.id")
+          gh api -H 'Accept: application/octet-stream' "repos/$R/releases/assets/$id" > "$D/kit-win.zip"; echo "9dca253b7f7d9affaddcf43d9cf37d9f6cc64ac742767dc50a036f35a43b61a1  $D/kit-win.zip" | sha256sum -c - >/dev/null; 7z x -bd -o"$(cygpath -w "$D")\\kit" "$(cygpath -w "$D")\\kit-win.zip" >/dev/null
+          gh release download v0.40.6 -R "$R" -p Videorc-0.40.6-win-x64.exe -O "$D/old.exe"; echo "71976679aacefc3f1811de7aaccde63f0d9d617d00e2a3e9325ef9c6331769b2  $D/old.exe" | sha256sum -c - >/dev/null
+          cp dl/*-win-x64.exe "$D/new/new.exe"; NEW="$(cygpath -w "$D/new/new.exe")"
+          echo "NEW=$NEW" >> "$GITHUB_ENV"; echo "files ok"
+      - name: Steps
+        shell: pwsh
+        run: '& "$env:RUNNER_TEMP\in\kit\run.ps1" "$env:RUNNER_TEMP\in\old.exe" $env:NEW 2>$null'
+      - name: Details, back into the private draft
+        if: always()
+        shell: bash
+        run: |
+          . scripts/check-0407-profile/env-win; f="$(cygpath -u "$RUNNER_TEMP")/prof/detail.zip"; [ -e "$f" ] || exit 0
+          id=$(gh api "repos/$R/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$KIT\")|.id")
+          curl -sf -o /dev/null -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/zip' --data-binary "@$f" "https://uploads.github.com/repos/$R/releases/$id/assets?name=detail-win-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip" && echo "details kept"
