@@ -1217,7 +1217,7 @@ fn redact_url_detailed(text: &str) -> Option<(String, bool, u32)> {
         return None;
     }
     if (scheme.eq_ignore_ascii_case("rtmp") || scheme.eq_ignore_ascii_case("rtmps"))
-        && !text.contains('•')
+        && !is_masked_stream_address(tail)
     {
         return Some((format!("{scheme}://<redacted:rtmp-url>"), true, 0));
     }
@@ -1232,7 +1232,18 @@ fn redact_url_detailed(text: &str) -> Option<(String, bool, u32)> {
     } else {
         authority.to_string()
     };
-    let (redacted_rest, query_secrets) = redact_sensitive_url_query(rest);
+    let (redacted_rest, query_secrets) = match rest.split_once('?') {
+        // An SRT address' options can hold the key in more than one way.
+        Some((path, options))
+            if scheme.eq_ignore_ascii_case("srt")
+                && !options.is_empty()
+                && !options.starts_with(SECRET_REDACTION)
+                && !options.starts_with('•') =>
+        {
+            (format!("{path}?{SECRET_REDACTION}"), 1)
+        }
+        _ => redact_sensitive_url_query(rest),
+    };
     if !had_url_creds && query_secrets == 0 {
         return None;
     }
@@ -1241,6 +1252,16 @@ fn redact_url_detailed(text: &str) -> Option<(String, bool, u32)> {
         had_url_creds,
         query_secrets,
     ))
+}
+
+/// What `redact_stream_urls` leaves of an address: `host/app/••••`, with
+/// `?••••` behind it when there were options.
+fn is_masked_stream_address(tail: &str) -> bool {
+    // A sentence can go on right behind the address.
+    let tail = tail.trim_end_matches(|ch: char| ch.is_ascii_punctuation());
+    let address = tail.strip_suffix("?••••").unwrap_or(tail);
+    let path = address.find('/').map_or("", |at| &address[at..]);
+    tail.contains('•') && !address.contains('?') && crate::state::short_stream_path(path) == path
 }
 
 fn redact_sensitive_url_query(rest: &str) -> (String, u32) {
@@ -1289,6 +1310,16 @@ fn is_sensitive_query_param(name: &str) -> bool {
             | "auth"
             | "secret"
             | "client_secret"
+            | "id_token"
+            | "code"
+            | "password"
+            | "passphrase"
+            | "streamid"
+            | "stream_key"
+            | "streamkey"
+            | "sig"
+            | "signature"
+            | "x-amz-signature"
     )
 }
 
@@ -1318,6 +1349,10 @@ fn redact_inline_sensitive_text(
         changed = true;
     }
     if let Some(updated) = redact_auth_headers_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
+    if let Some(updated) = redact_named_fields_in_text(&current, summary) {
         current = updated;
         changed = true;
     }
@@ -1442,6 +1477,78 @@ fn is_header_value_delimiter(ch: char) -> bool {
         )
 }
 
+/// One text for the log, with what looks private left out.
+pub(crate) fn clean_log_text(text: &str) -> String {
+    let text = crate::state::redact_stream_urls(text);
+    redact_inline_sensitive_text(&text, &[], &mut SupportBundleRedactionSummary::default())
+        .unwrap_or(text)
+}
+
+/// A field's name whose value never belongs in a text.
+fn is_private_field(name: &str, value: &str) -> bool {
+    let name = normalize_key(name);
+    is_secret_key(&name)
+        || name.contains("passphrase")
+        || matches!(
+            name.as_str(),
+            "cookie" | "setcookie" | "verifier" | "secwebsocketprotocol"
+        )
+        || (name == "key" && value.len() >= 16 && !value.contains(' '))
+}
+
+/// `name: "value"`, in every way a line can quote it (`"`, `'`, `\"`).
+fn redact_named_fields_in_text(
+    text: &str,
+    summary: &mut SupportBundleRedactionSummary,
+) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let (mut cursor, mut at) = (0usize, 0usize);
+    while let Some(colon) = text[at..].find(':').map(|offset| at + offset) {
+        at = colon + 1;
+        let name = text[..colon].trim_end_matches(['"', '\'', '\\']);
+        let name = name
+            .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+            .next()
+            .unwrap_or_default();
+        let rest = text[at..].trim_start_matches(' ');
+        let rest = ["Some(", "String(", "Zeroizing("]
+            .into_iter()
+            .fold(rest, |rest, wrap| rest.strip_prefix(wrap).unwrap_or(rest));
+        let slashes = rest.len() - rest.trim_start_matches('\\').len();
+        if name.is_empty() || !rest[slashes..].starts_with(['"', '\'']) {
+            continue;
+        }
+        let (quote, value) = rest.split_at(slashes + 1);
+        let start = text.len() - value.len();
+        // A line that was cut short has no closing quote.
+        let mut end = text.len();
+        for (offset, _) in value.match_indices(quote) {
+            let escaped = slashes == 0 && {
+                let before = &value[..offset];
+                (before.len() - before.trim_end_matches('\\').len()) % 2 == 1
+            };
+            if !escaped {
+                end = start + offset;
+                break;
+            }
+        }
+        let value = &text[start..end];
+        if value.is_empty() || value.starts_with(SECRET_REDACTION) || !is_private_field(name, value)
+        {
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(SECRET_REDACTION);
+        summary.secret_values += 1;
+        (cursor, at) = (end, end);
+    }
+    if cursor == 0 {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
 fn redact_auth_headers_in_text(
     text: &str,
     summary: &mut SupportBundleRedactionSummary,
@@ -1550,6 +1657,8 @@ fn redact_kv_secrets_in_text(
         "streamkey=",
         "client_secret=",
         "secret_key=",
+        "passphrase=",
+        "password=",
     ];
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
@@ -1711,6 +1820,24 @@ fn looks_like_prefixed_secret(token: &str) -> bool {
         || (token.starts_with("gsk_") && token.len() >= 8)
         || (token.starts_with("ghp_") && token.len() >= 8)
         || (token.starts_with("xoxb-") && token.len() >= 9)
+        || (token.starts_with("eyJ") && token.len() >= 10)
+        || token == "ai-gateway-auth"
+        || looks_like_stream_key(token)
+}
+
+/// `live_123456789_…` (Twitch) and `ab1d-efgh-…` in four or five groups of
+/// four (YouTube).
+fn looks_like_stream_key(token: &str) -> bool {
+    if let Some(rest) = token.strip_prefix("live_") {
+        return rest.len() >= 12 && rest.starts_with(|ch: char| ch.is_ascii_digit());
+    }
+    let groups = token.split('-');
+    matches!(groups.clone().count(), 4 | 5)
+        && groups
+            .clone()
+            .all(|group| group.len() == 4 && !group.contains('_'))
+        && token.contains(|ch: char| ch.is_ascii_digit())
+        && token.contains(|ch: char| ch.is_ascii_lowercase())
 }
 
 fn redact_home_path(text: &str) -> Option<String> {
@@ -3049,6 +3176,42 @@ mod tests {
                 text.contains(line),
                 "expected ordinary line to stay: {line}"
             );
+        }
+    }
+
+    #[test]
+    fn support_bundle_cleans_quoted_fields_and_stream_addresses() {
+        let lines = [
+            r#"Text("{\"targetId\":\"twitch\",\"streamKey\":\"canary-1\"}")"#,
+            r#"{"code":"session-start-failed","verifier":"canary-2"}"#,
+            "srt://h.test:9000?streamid=canary-3&passphrase=canary-4",
+            "Error opening rtmp://d.test/live/canary-7?sign=a/••••: refused",
+            "Error opening rtmp://e.test/live/canary-8/••••: refused",
+            "pushing live_123456789_canary5 and ab1d-efgh-ijkl-mnop-qrst",
+            "https://h.test/back?code=canary-6&lang=en",
+        ];
+        let mut input = minimal_input(None);
+        // The app's own lines and the last lines of a crash come this way.
+        input.renderer_diagnostics = Some(serde_json::json!({
+            "logs": lines.map(|line| serde_json::json!({ "message": line })),
+            "runtimeInfo": { "backendCrashes": [{ "stderrTail": lines }] },
+        }));
+        let directory =
+            std::env::temp_dir().join(format!("videorc-fields-test-{}", uuid::Uuid::new_v4()));
+        input.output_directory = Some(directory.clone());
+        let result = export_support_bundle(input).unwrap();
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+        for gone in ["canary", "ab1d-efgh"] {
+            assert!(!text.contains(gone), "{gone}");
+        }
+        for kept in [
+            "targetId",
+            "session-start-failed",
+            "srt://h.test:9000?",
+            "lang=en",
+        ] {
+            assert!(text.contains(kept), "{kept}");
         }
     }
 

@@ -1473,19 +1473,47 @@ pub struct AppState {
     pub buddy_library: Arc<crate::cohost_library::LibraryShared>,
 }
 
-/// Masks the path of every `rtmp://` / `rtmps://` URL in a log line. FFmpeg
+/// The path of a stream address as it may be shown: the application's name
+/// (`/app`, `/live2`) when it is a known one, and nothing of what follows.
+pub(crate) fn short_stream_path(path: &str) -> String {
+    const APPLICATIONS: [&str; 5] = ["app", "live", "live2", "rtmp", "x"];
+    const PLACEHOLDER: &str = "<stream-key>";
+    let inner = path.trim_matches('/');
+    if path.is_empty() {
+        return String::new();
+    }
+    match inner.split_once('/') {
+        Some((first, more)) if APPLICATIONS.contains(&first) => {
+            let more = if more == PLACEHOLDER {
+                more
+            } else {
+                "••••"
+            };
+            format!("/{first}/{more}")
+        }
+        None if inner == PLACEHOLDER => format!("/{inner}"),
+        _ => "/••••".to_string(),
+    }
+}
+
+/// Masks the path and the options of every `rtmp://`, `rtmps://` and `srt://`
+/// URL in a text. FFmpeg
 /// reports output failures with the full destination URL, and for RTMP
 /// destinations the path IS the stream key (seen live on 2026-09-26: a Kick
 /// key landed in `backend.log` and the in-app log). Host and port stay so the
 /// destination is still recognisable.
 pub(crate) fn redact_stream_urls(message: &str) -> String {
-    const SCHEMES: [&str; 2] = ["rtmps://", "rtmp://"];
+    const SCHEMES: [&str; 3] = ["rtmps://", "rtmp://", "srt://"];
+    let lower = message.to_ascii_lowercase();
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
     while !rest.is_empty() {
         let Some((idx, scheme)) = SCHEMES
             .into_iter()
-            .filter_map(|scheme| rest.find(scheme).map(|idx| (idx, scheme)))
+            .filter_map(|scheme| {
+                let here = message.len() - rest.len();
+                lower[here..].find(scheme).map(|idx| (idx, scheme))
+            })
             .min_by_key(|(idx, _)| *idx)
         else {
             out.push_str(rest);
@@ -1494,7 +1522,7 @@ pub(crate) fn redact_stream_urls(message: &str) -> String {
         out.push_str(&rest[..idx]);
         let after_scheme = &rest[idx + scheme.len()..];
         let host_end = after_scheme
-            .find(|c: char| c == '/' || c == '|' || c.is_whitespace() || c == '"' || c == '\'')
+            .find(|c: char| matches!(c, '/' | '?' | '#' | '|' | '"' | '\'') || c.is_whitespace())
             .unwrap_or(after_scheme.len());
         let host = &after_scheme[..host_end];
         out.push_str(scheme);
@@ -1507,30 +1535,20 @@ pub(crate) fn redact_stream_urls(message: &str) -> String {
             None => out.push_str(host),
         }
         let tail = &after_scheme[host_end..];
-        if tail.starts_with('/') {
+        if tail.starts_with(['/', '?', '#']) {
             let path_end = tail
                 .find(|c: char| c == '|' || c.is_whitespace() || c == '"' || c == '\'')
                 .unwrap_or(tail.len());
             // FFmpeg writes `Error opening <url>: <reason>`; the colon is
             // punctuation, not part of the key.
-            let path_end = if tail[..path_end].ends_with(':') {
-                path_end - 1
-            } else {
-                path_end
+            let path_end = tail[..path_end].trim_end_matches([':', ',', ')']).len();
+            let (path, options) = match tail[..path_end].split_once(['?', '#']) {
+                Some((path, options)) => (path, Some(options)),
+                None => (&tail[..path_end], None),
             };
-            let path = &tail[..path_end];
-            // Keep an already-redacted path readable. Otherwise keep the
-            // application path (`/app`, `/live2`) and mask the last segment,
-            // which is where every RTMP provider puts the key.
-            if path.ends_with("/<stream-key>") || path.ends_with("/••••") {
-                out.push_str(path);
-            } else {
-                let application = path
-                    .trim_end_matches('/')
-                    .rsplit_once('/')
-                    .map_or("", |(application, _)| application);
-                out.push_str(application);
-                out.push_str("/••••");
+            out.push_str(&short_stream_path(path));
+            if options.is_some() {
+                out.push_str("?••••");
             }
             rest = &tail[path_end..];
         } else {
@@ -2286,6 +2304,36 @@ mod redact_stream_urls_tests {
             "Kick rtmps://host:443/app/<stream-key> ready"
         );
         assert_eq!(redact_stream_urls("no urls here"), "no urls here");
+        for (line, kept) in [
+            (
+                "to RTMP://h/live/k1?sign=a/b x",
+                "to rtmp://h/live/••••?•••• x",
+            ),
+            ("to rtmp://h?k1", "to rtmp://h?••••"),
+            ("to rtmp://h#k1", "to rtmp://h?••••"),
+            (
+                "to rtmp://h/<stream-key>, (rtmp://i/app/k1)",
+                "to rtmp://h/<stream-key>, (rtmp://i/app/••••)",
+            ),
+            ("to rtmp://h/live/k1/more x", "to rtmp://h/live/•••• x"),
+            ("to rtmp://h/k1/more: x", "to rtmp://h/••••: x"),
+            (
+                "to rtmp://h/live/k1?sign=a/••••",
+                "to rtmp://h/live/••••?••••",
+            ),
+            ("to rtmp://h/live/k1/••••", "to rtmp://h/live/••••"),
+            (
+                "to rtmp://h/live/••••?•••• x",
+                "to rtmp://h/live/••••?•••• x",
+            ),
+            (
+                "to srt://h:9000?streamid=k1&passphrase=k2: x",
+                "to srt://h:9000?••••: x",
+            ),
+            ("to srt://h:9000 x", "to srt://h:9000 x"),
+        ] {
+            assert_eq!(redact_stream_urls(line), kept);
+        }
         assert_eq!(redact_stream_urls("rtmps://host.only"), "rtmps://host.only");
     }
 }

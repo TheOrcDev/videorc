@@ -8,11 +8,17 @@ import { runSmokeCargoTest } from './lib/smoke-cargo-test.mjs'
 import { spawnProcessGroup } from './lib/process-group.mjs'
 import { assertSceneSwitchPixels } from './lib/scene-switch-pixels.mjs'
 import { analyzeRecording, writeReports } from './lib/recording-analyzer.mjs'
+import { fixtureH264EncoderArgs } from './lib/ffmpeg-available.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const directory = mkdtempSync(join(tmpdir(), 'videorc-scene-switch-pixels-'))
 const ffmpeg = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
 const ffprobe = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
+// Videorc's own FFmpeg is LGPL and has no libx264.
+const fixtureEncoder = fixtureH264EncoderArgs(ffmpeg)
+const videoEncoder = fixtureEncoder.includes('libx264')
+  ? [...fixtureEncoder, '-crf', '12']
+  : fixtureEncoder
 console.log(`Scene switch artifact evidence: ${directory}`)
 await runSmokeCargoTest(
   [
@@ -54,12 +60,7 @@ for (const mode of process.platform === 'darwin' ? ['cpu', 'metal'] : ['cpu']) {
   await once(server, 'listening')
   try {
     const encoder = [
-      '-c:v',
-      'libx264',
-      '-preset',
-      'ultrafast',
-      '-crf',
-      '12',
+      ...videoEncoder,
       '-pix_fmt',
       'yuv420p',
       '-color_range',

@@ -53,6 +53,8 @@ mod camera_cut;
 mod camera_effect_metal;
 mod camera_fixture;
 mod camera_low_light;
+#[cfg(any(target_os = "windows", test))]
+mod camera_packet_pipe;
 mod camera_pool;
 mod camera_sync;
 mod camera_sync_check;
@@ -224,6 +226,7 @@ mod live_render;
 mod live_scene;
 mod live_source_switch;
 mod live_status;
+mod log_setup;
 mod machine_facts;
 mod marker_voice;
 mod metal_compositor;
@@ -476,9 +479,6 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 use uuid::Uuid;
 
 const ENTITLEMENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -528,24 +528,6 @@ use crate::youtube::{
     YouTubeStreamStatusResult,
 };
 use crate::youtube::{YouTubeThumbnailResult, YouTubeThumbnailRetryParams};
-
-/// Stderr writer that reports every write as successful even when the real
-/// write fails (e.g. the parent process died and the pipe broke). See the
-/// tracing init below for why log writes must never be able to kill the
-/// backend.
-struct FailSilentStderr;
-
-impl std::io::Write for FailSilentStderr {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let _ = std::io::stderr().write(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let _ = std::io::stderr().flush();
-        Ok(())
-    }
-}
 
 /// Sleep, then terminate without allocating, locking, logging, or writing.
 /// This is the final edge used when a supervisor or graceful runtime is
@@ -707,20 +689,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // One JSON line on stderr per panic so the supervisor's crash record
     // (backend-crashes.json) names the cause; see panic_hook.rs.
     panic_hook::install();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::from_default_env().add_directive("videorc_backend=info".parse()?),
-        )
-        // NOT plain std::io::stderr: the fmt layer's writer panics on write
-        // failure, and a panic aborts the whole backend (panic hook → abort).
-        // If the supervisor/parent dies first, stderr becomes a broken pipe
-        // and the next log line would kill an otherwise healthy backend
-        // mid-recording. Logging must never be load-bearing.
-        .with_writer(|| FailSilentStderr)
-        .finish()
-        // The support bundle's capture lines (plan 213 F3).
-        .with(capture_log::layer())
-        .init();
+    log_setup::init()?;
     // A take is work the user watches: full CPU speed while hidden (#3113).
     // After the log is up, so a refusal is in it; before any child starts.
     let _ = power_throttling::opt_out_current_process();

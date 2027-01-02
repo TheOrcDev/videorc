@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 /// back to the compositor's frames.
 pub(crate) const READBACK_FRESH: Duration = Duration::from_millis(750);
 
-/// The media thread reads back at most this often (the Preview's 30 fps).
-pub(crate) const READBACK_INTERVAL: Duration = Duration::from_millis(30);
+/// The media thread reads back this often (the Preview's 30 fps).
+pub(crate) const READBACK_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 /// One Preview frame read back from the GPU.
 #[derive(Debug)]

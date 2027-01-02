@@ -247,7 +247,13 @@ impl OwnedProcessLedger {
         let mut dead = Vec::new();
         let mut mismatched = Vec::new();
         let mut unprobeable = Vec::new();
-        let mut matching = classify(&stale, &mut dead, &mut mismatched, &mut unprobeable);
+        let mut matching = classify(
+            &stale,
+            &mut dead,
+            &mut mismatched,
+            &mut unprobeable,
+            probe_process,
+        );
         report.attempted = matching.clone();
         if cfg!(windows) {
             signal_pids(matching.iter().map(|record| record.pid), Signal::Kill);
@@ -257,6 +263,7 @@ impl OwnedProcessLedger {
                 &mut dead,
                 &mut mismatched,
                 &mut unprobeable,
+                probe_process,
             );
         } else {
             signal_pids(matching.iter().map(|record| record.pid), Signal::Terminate);
@@ -266,6 +273,7 @@ impl OwnedProcessLedger {
                 &mut dead,
                 &mut mismatched,
                 &mut unprobeable,
+                probe_process,
             );
             signal_pids(matching.iter().map(|record| record.pid), Signal::Kill);
             matching = wait_for_exit(
@@ -274,6 +282,7 @@ impl OwnedProcessLedger {
                 &mut dead,
                 &mut mismatched,
                 &mut unprobeable,
+                probe_process,
             );
         }
         report.confirmed_dead = dead;
@@ -350,10 +359,11 @@ fn classify(
     dead: &mut Vec<OwnedProcessRecord>,
     mismatched: &mut Vec<OwnedProcessRecord>,
     unprobeable: &mut Vec<OwnedProcessRecord>,
+    probe: impl Fn(u32) -> ProbeResult,
 ) -> Vec<OwnedProcessRecord> {
     let mut matching = Vec::new();
     for record in records {
-        match probe_process(record.pid) {
+        match probe(record.pid) {
             ProbeResult::Dead => dead.push(record.clone()),
             ProbeResult::Unprobeable => unprobeable.push(record.clone()),
             ProbeResult::Live(identity) => match &record.identity {
@@ -368,20 +378,29 @@ fn classify(
     matching
 }
 
+/// Waits for the signalled `records` to end, and for the `unprobeable` ones: a
+/// process on its way out can stop naming itself before it is gone (Windows
+/// takes the image name away first). One that stays is kept, never signalled.
 fn wait_for_exit(
     records: Vec<OwnedProcessRecord>,
     timeout: Duration,
     dead: &mut Vec<OwnedProcessRecord>,
     mismatched: &mut Vec<OwnedProcessRecord>,
     unprobeable: &mut Vec<OwnedProcessRecord>,
+    probe: impl Fn(u32) -> ProbeResult,
 ) -> Vec<OwnedProcessRecord> {
     let deadline = Instant::now() + timeout;
-    let mut remaining = classify(&records, dead, mismatched, unprobeable);
-    while !remaining.is_empty() && Instant::now() < deadline {
+    let mut remaining = records;
+    loop {
+        let unnamed = std::mem::take(unprobeable);
+        remaining = classify(&remaining, dead, mismatched, unprobeable, &probe);
+        let named_again = classify(&unnamed, dead, mismatched, unprobeable, &probe);
+        unprobeable.extend(named_again);
+        if remaining.is_empty() && unprobeable.is_empty() || Instant::now() >= deadline {
+            return remaining;
+        }
         std::thread::sleep(Duration::from_millis(25));
-        remaining = classify(&remaining, dead, mismatched, unprobeable);
     }
-    remaining
 }
 
 /// What the platform said about one PID before liveness is re-checked.
@@ -703,6 +722,65 @@ mod tests {
         let _ = stale.wait();
         let _ = adopted.kill();
         let _ = adopted.wait();
+    }
+
+    /// Windows takes an ending process's image name away before the process is
+    /// gone. That engine was reported as one that could not be stopped, and
+    /// Videorc refused to start another.
+    #[test]
+    fn a_process_that_stops_naming_itself_is_waited_for() {
+        let record = |pid| OwnedProcessRecord {
+            pid,
+            label: "backend".to_string(),
+            started_at: "t".to_string(),
+            identity: Some(ProcessIdentity {
+                birth_token: pid.to_string(),
+                executable_path: "videorc-backend".to_string(),
+            }),
+        };
+        let looks = std::cell::Cell::new(0);
+        let probe = |pid: u32| {
+            looks.set(looks.get() + 1);
+            match pid {
+                // Signalled, then on its way out, then gone.
+                10 if looks.get() < 3 => ProbeResult::Live(record(10).identity.unwrap()),
+                // Could not be asked from the first look on.
+                10 | 20 if looks.get() < 12 => ProbeResult::Unprobeable,
+                10 | 20 => ProbeResult::Dead,
+                _ => ProbeResult::Unprobeable,
+            }
+        };
+        let (mut dead, mut mismatched) = (Vec::new(), Vec::new());
+        let mut unprobeable = vec![record(20)];
+        let remaining = wait_for_exit(
+            vec![record(10)],
+            Duration::from_secs(10),
+            &mut dead,
+            &mut mismatched,
+            &mut unprobeable,
+            probe,
+        );
+        assert_eq!(remaining, vec![]);
+        assert_eq!(unprobeable, vec![]);
+        assert_eq!(mismatched, vec![]);
+        let mut pids: Vec<u32> = dead.iter().map(|record| record.pid).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, [10, 20]);
+
+        // One that never says what it is stays on record, and is never gone.
+        let mut unprobeable = vec![record(30)];
+        let mut dead = Vec::new();
+        let remaining = wait_for_exit(
+            Vec::new(),
+            Duration::from_millis(60),
+            &mut dead,
+            &mut mismatched,
+            &mut unprobeable,
+            probe,
+        );
+        assert_eq!(remaining, vec![]);
+        assert_eq!(unprobeable, vec![record(30)]);
+        assert_eq!(dead, vec![]);
     }
 
     #[test]

@@ -276,7 +276,8 @@ Re-verified on `d19eb914e`.
   on a full port at its smallest size too (Linux and Windows say so; a Mac
   never does), cameras that are only ready give way to it one at a time,
   from the end of the ready list (`camera_room.rs`, W151). They come back
-  when the port has room, or at once if the start came to nothing. A camera
+  when the port has room, or at once if the start came to nothing,
+  ahead of the other ready cameras on that port. A camera
   on air, or one a file records, never gives way.
   A scene's second camera (Dual split, Picture in picture, 9:16) asks for room
   the same way when a scene shows it (W422), after the scene's main camera and
