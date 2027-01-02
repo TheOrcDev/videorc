@@ -1132,22 +1132,29 @@ mod tests {
             "refusals publish nothing"
         );
 
-        // MP3 and Opus in, when this FFmpeg can make them: 48 kHz stereo s16
-        // out, at the same loudness.
-        for (encoder, extension) in [("libmp3lame", "mp3"), ("libopus", "ogg")] {
-            if !ffmpeg_has_encoder(&ffmpeg, encoder) {
-                crate::ffmpeg::for_tests::skip(&format!("{extension}: FFmpeg has no {encoder}"));
-                continue;
-            }
+        // MP3 and Opus in: 48 kHz stereo s16 out, at the same loudness.
+        // Uses pre-encoded fixtures when this FFmpeg lacks libmp3lame or
+        // libopus (e.g. the shipped macOS LGPL build, which still decodes
+        // both formats natively).
+        const MP3_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/sound-tone.mp3");
+        const OGG_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/sound-tone.ogg");
+        for (encoder, extension, fixture) in [
+            ("libmp3lame", "mp3", MP3_FIXTURE),
+            ("libopus", "ogg", OGG_FIXTURE),
+        ] {
             let encoded = dir.join(format!("encoded.{extension}"));
-            let made = Command::new(&ffmpeg)
-                .args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-i"])
-                .arg(&path)
-                .args(["-c:a", encoder, "-b:a", "128k"])
-                .arg(&encoded)
-                .status()
-                .unwrap();
-            assert!(made.success(), "{encoder} encode");
+            if ffmpeg_has_encoder(&ffmpeg, encoder) {
+                let made = Command::new(&ffmpeg)
+                    .args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-i"])
+                    .arg(&path)
+                    .args(["-c:a", encoder, "-b:a", "128k"])
+                    .arg(&encoded)
+                    .status()
+                    .unwrap();
+                assert!(made.success(), "{encoder} encode");
+            } else {
+                std::fs::write(&encoded, fixture).unwrap();
+            }
             let sound = import_sound(&database, &encoded, None, &ffmpeg).unwrap();
             assert_eq!(sound.name, "encoded");
             assert!((450..=600).contains(&sound.duration_ms), "{sound:?}");

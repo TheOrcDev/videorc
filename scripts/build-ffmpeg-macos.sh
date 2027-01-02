@@ -2,6 +2,10 @@
 set -euo pipefail
 
 FFMPEG_VERSION="${FFMPEG_VERSION:-8.1.1}"
+# Official SHA-256 of ffmpeg-8.1.1.tar.xz from ffmpeg.org/releases/.
+if [[ -z "${FFMPEG_SOURCE_SHA256:-}" && "${FFMPEG_VERSION}" == "8.1.1" ]]; then
+  FFMPEG_SOURCE_SHA256="b6863adde98898f42602017462871b5f6333e65aec803fdd7a6308639c52edf3"
+fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCH="$(uname -m)"
 SOURCE_URL="https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"

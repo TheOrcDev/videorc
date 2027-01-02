@@ -20468,25 +20468,18 @@ mod tests {
 
     #[test]
     fn a_webm_video_takeover_imports() {
-        let Some(ffmpeg) = video_fixture_ffmpeg(&["libvpx-vp9", "libopus"]) else {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&[]) else {
             return;
         };
         let dir = TestTempDir::new("video-takeover-webm");
         let source = dir.join("b-roll.webm");
-        make_video_fixture(
-            &ffmpeg,
+        // Pre-encoded VP9 + Opus fixture: the shipped macOS LGPL FFmpeg
+        // decodes WebM natively without bundling libvpx/libopus encoders.
+        std::fs::write(
             &source,
-            "1",
-            &[
-                "-c:v",
-                "libvpx-vp9",
-                "-deadline",
-                "realtime",
-                "-c:a",
-                "libopus",
-            ]
-            .map(String::from),
-        );
+            include_bytes!("../tests/fixtures/video-takeover.webm"),
+        )
+        .expect("write webm fixture");
         let database = test_database();
         let screen = database
             .import_screen_video(source.to_str().unwrap(), &ffmpeg)
