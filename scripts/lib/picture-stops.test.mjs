@@ -95,6 +95,12 @@ test('a compositor that goes silent fails, before the work, after it and between
   }
 })
 
+test('a silence during long work fails, though the windows come back', async () => {
+  const late = windows().map(([end, gap]) => [end < 4_000 ? end : end + 16_000, gap])
+  const { work, options } = compositor(late, 25_000)
+  await assert.rejects(withoutPictureStops(work, options), /no pictures for 15000 ms/)
+})
+
 test('work that fails says so at once', async () => {
   const { options, clock } = compositor(windows(), 300)
   const work = async () => {

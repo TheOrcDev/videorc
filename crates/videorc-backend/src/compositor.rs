@@ -10209,7 +10209,8 @@ async fn run_synthetic_compositor_loop(
                             gpu_command_wait_times_ms.clear();
                             gpu_total_times_ms.clear();
                             frame_store_publish_times_ms.clear();
-                            tick_gap_times_ms.clear();
+                            // The tick gaps stay for the next window: the one
+                            // that holds a stop must not vanish with it.
                             live_source_refresh_times_ms.clear();
                             preview_surface_progress_times_ms.clear();
                             compositor_status_progress_times_ms.clear();
@@ -10240,7 +10241,7 @@ async fn run_synthetic_compositor_loop(
                             gpu_command_wait_times_ms.clear();
                             gpu_total_times_ms.clear();
                             frame_store_publish_times_ms.clear();
-                            tick_gap_times_ms.clear();
+                            // The tick gaps stay, as above.
                             live_source_refresh_times_ms.clear();
                             preview_surface_progress_times_ms.clear();
                             compositor_status_progress_times_ms.clear();

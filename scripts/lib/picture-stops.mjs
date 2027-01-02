@@ -46,7 +46,8 @@ export async function withoutPictureStops(
   const silent = () =>
     new Error(`The compositor reported no pictures for ${deadlineMs} ms ${during}`)
 
-  // Start with a new window: a stop from before the work is not its fault.
+  // Start with a new window: a stop from before the work is not its fault. Only
+  // one in this window's very last tick still counts, as a real stop should.
   const startedAt = now()
   while ((await endedWindow()) === null) {
     if (now() - startedAt > deadlineMs) throw silent()
@@ -74,14 +75,13 @@ export async function withoutPictureStops(
           throw new Error(`The picture stopped for ${Math.round(gap)} ms ${during}`)
         }
       }
-      if (doneAt === null) continue
-      if (gap !== null && now() - doneAt >= settleMs) {
+      if (now() - heardAt > deadlineMs) throw silent()
+      if (doneAt !== null && gap !== null && now() - doneAt >= settleMs) {
         // A gap is noted when the next tick starts: one in the tick that closes
         // a window is in the window after it, so that one is read too.
         if (settled) return
         settled = true
       }
-      if (now() - Math.max(doneAt, heardAt) > deadlineMs) throw silent()
     }
   })()
   // Settle both before teardown; what went wrong in the work comes first.
