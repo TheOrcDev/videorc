@@ -331,9 +331,15 @@ test('a trap that fails says so and changes nothing else', async () => {
   assert.match(lines.join(), /could not save the hung Stop: no such tool/)
 })
 
-const realFfmpeg = ['/opt/homebrew/bin/ffmpeg', '/opt/homebrew/opt/ffmpeg@8/bin/ffmpeg'].find(
-  existsSync
-)
+const realFfmpeg = [
+  process.env.VIDEORC_SMOKE_FFMPEG_PATH,
+  process.env.VIDEORC_BUNDLED_FFMPEG_PATH,
+  '/opt/homebrew/bin/ffmpeg',
+  '/opt/homebrew/opt/ffmpeg@8/bin/ffmpeg'
+].find((candidate) => candidate && existsSync(candidate))
+if (process.platform === 'darwin' && process.env.VIDEORC_REQUIRE_FFMPEG === '1' && !realFfmpeg) {
+  throw new Error('VIDEORC_REQUIRE_FFMPEG is set on macOS, but no real FFmpeg binary was found')
+}
 
 test(
   'on a Mac: a real FFmpeg waiting on a pipe nobody closes is caught in read()',

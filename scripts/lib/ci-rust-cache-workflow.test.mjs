@@ -131,6 +131,50 @@ test('the Windows gates fetch the pinned FFmpeg before any backend test, and req
   assert.match(run, /GITHUB_ENV -Value 'VIDEORC_REQUIRE_FFMPEG=1'/)
 })
 
+test('only main stores the pinned macOS FFmpeg of the macOS Rust job', () => {
+  const { steps } = load(readFileSync(new URL('ci.yml', workflowsDir), 'utf8')).jobs.rust
+  const holdsFfmpeg = (step) => step.with?.path?.includes('vendor/ffmpeg/current')
+  assert.deepEqual(
+    steps.filter(holdsFfmpeg).map((step) => step.uses.split('@')[0]),
+    ['actions/cache/restore', 'actions/cache/save']
+  )
+  const save = steps.findLast(holdsFfmpeg)
+  assert.ok(save.if.includes(MAIN_ONLY_SAVE_IF.slice(4, -3)), save.if)
+})
+
+test('the macOS Rust job builds the pinned FFmpeg before the tests, requires it, and runs the long FFmpeg tests', () => {
+  const { steps } = load(readFileSync(new URL('ci.yml', workflowsDir), 'utf8')).jobs.rust
+  const built = steps.findIndex((step) => step.run === 'pnpm ffmpeg:build:macos')
+  const tested = steps.findIndex((step) => step.name === 'Test')
+  const longStep = steps.find((step) => step.name === 'Long FFmpeg tests (run by name)')
+  const stopTrap = steps.find((step) => step.name === 'Mac FFmpeg stop-hang-trap script test')
+  assert.ok(built >= 0 && built < tested, 'FFmpeg is built before the tests')
+  const pinnedBin = '${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg'
+  assert.equal(steps[tested].env.VIDEORC_BUNDLED_FFMPEG_PATH, pinnedBin)
+  assert.equal(steps[tested].env.VIDEORC_REQUIRE_FFMPEG, '1')
+  assert.ok(longStep, 'macOS Rust job runs Long FFmpeg tests (run by name)')
+  assert.equal(longStep.env.VIDEORC_BUNDLED_FFMPEG_PATH, pinnedBin)
+  assert.equal(longStep.env.VIDEORC_REQUIRE_FFMPEG, '1')
+  assert.ok(
+    longStep.run.includes('PATH="$GITHUB_WORKSPACE/vendor/ffmpeg/current/bin:$PATH"'),
+    longStep.run
+  )
+  const names = [...longStep.run.matchAll(/^ *(\w+)::\w+::(\w+)/gm)]
+  assert.ok(longStep.run.includes(`ok\\. ${names.length} passed`), `${names.length} tests are named`)
+  for (const [, module, name] of names) {
+    const url = new URL(`../../crates/videorc-backend/src/${module}.rs`, import.meta.url)
+    const source = readFileSync(url, 'utf8')
+    assert.match(source, new RegExp(`#\\[ignore[^\\n]*\\n\\s*(async )?fn ${name}\\(`))
+  }
+  assert.ok(stopTrap, 'macOS Rust job runs the Mac FFmpeg stop-hang-trap test')
+  assert.equal(stopTrap.env.VIDEORC_SMOKE_FFMPEG_PATH, pinnedBin)
+  assert.equal(stopTrap.env.VIDEORC_REQUIRE_FFMPEG, '1')
+  assert.ok(stopTrap.run.includes("grep -qx '# skipped 0'"), stopTrap.run)
+
+  const buildScript = readFileSync(new URL('../build-ffmpeg-macos.sh', import.meta.url), 'utf8')
+  assert.match(buildScript, /FFMPEG_SOURCE_SHA256="[0-9a-f]{64}"/)
+})
+
 test('Linux Rust gates job timeout leaves headroom for a cold build', () => {
   const linux = load(readFileSync(new URL('linux.yml', workflowsDir), 'utf8'))
   assert.equal(linux.jobs.gates['timeout-minutes'], 90)
