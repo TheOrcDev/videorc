@@ -294,6 +294,43 @@ export function nativeWindowsScreenCandidates(devices) {
   ]
 }
 
+const SCREEN_START_TIMEOUT_MS = 20_000
+
+/**
+ * Starts the candidates in turn and returns the first whose capture goes live.
+ * At launch the Studio starts the same screen for Clips. When its start comes
+ * second it replaces the smoke's, which then answers `starting`. That is a
+ * screen on its way, not one that cannot start: it gets its time before the
+ * next candidate is tried.
+ */
+export async function startFirstLiveWindowsScreen(
+  candidates,
+  {
+    start,
+    readStatus,
+    stop,
+    timeoutMs = SCREEN_START_TIMEOUT_MS,
+    now = Date.now,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  }
+) {
+  const failures = []
+  for (const candidate of candidates) {
+    const isCandidate = (status) => !status?.sourceId || status.sourceId === candidate.id
+    let status = await start(candidate)
+    const deadline = now() + timeoutMs
+    while (status?.state === 'starting' && isCandidate(status) && now() < deadline) {
+      await sleep(100)
+      status = await readStatus()
+    }
+    if (status?.state === 'live' && isCandidate(status)) return { screen: candidate, failures }
+    const other = isCandidate(status) ? '' : ` (${status.sourceId})`
+    failures.push(`${candidate.id}: ${status?.state}${other} ${status?.message ?? ''}`.trim())
+    await stop()
+  }
+  return { screen: null, failures }
+}
+
 function takeFlag(values, name) {
   const matches = values.reduce((count, value) => count + (value === name ? 1 : 0), 0)
   if (matches > 1) throw new Error(`${name} may be supplied only once.`)

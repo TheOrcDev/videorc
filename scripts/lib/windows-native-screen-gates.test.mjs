@@ -16,6 +16,7 @@ import {
   windowsNativeScreenOutputPlan,
   SCENE_EDIT_SCREEN_TRANSFORM,
   sceneEditFrameRegions,
+  startFirstLiveWindowsScreen,
   requiredBmpPreviewAdvances,
   selectNativeWindowsScreen,
   windowsNativeScreenPerformanceBudgetContext,
@@ -327,6 +328,76 @@ test('native Windows screen selection prefers DXGI and falls back to gdigrab', (
     [dxgi.id, 'screen:gdigrab:desktop']
   )
   assert.deepEqual(nativeWindowsScreenCandidates([gdigrab]), [gdigrab])
+})
+
+const MONITOR = { id: 'screen:dxgi:monitor:one' }
+const GDIGRAB = { id: 'screen:gdigrab:desktop' }
+
+/** A backend whose starts and status reads answer from a script. */
+function scriptedScreens({ starts, statuses = [] }) {
+  const calls = []
+  let clock = 0
+  return {
+    calls,
+    options: {
+      timeoutMs: 1_000,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms
+      },
+      start: async ({ id }) => {
+        calls.push(`start ${id}`)
+        return starts[id]
+      },
+      readStatus: async () => (statuses.length > 1 ? statuses.shift() : statuses[0]),
+      stop: async () => {
+        calls.push('stop')
+      }
+    }
+  }
+}
+
+test('a screen start the Studio replaced with its own is waited for, not given up', async () => {
+  const starting = { state: 'starting', sourceId: MONITOR.id }
+  const { calls, options } = scriptedScreens({
+    starts: { [MONITOR.id]: starting },
+    statuses: [starting, { state: 'live', sourceId: MONITOR.id }]
+  })
+  assert.deepEqual(await startFirstLiveWindowsScreen([MONITOR, GDIGRAB], options), {
+    screen: MONITOR,
+    failures: []
+  })
+  assert.deepEqual(calls, [`start ${MONITOR.id}`])
+})
+
+test('a screen that cannot start, or never leaves starting, gives way to the next', async () => {
+  const live = { state: 'live', sourceId: GDIGRAB.id }
+  for (const [answer, statuses] of [
+    [{ state: 'failed', message: 'no duplication' }, []],
+    [{ state: 'starting' }, [{ state: 'starting' }]],
+    [{ state: 'starting' }, [{ state: 'failed' }]],
+    [{ state: 'live', sourceId: 'screen:dxgi:monitor:two' }, []]
+  ]) {
+    const { calls, options } = scriptedScreens({
+      starts: { [MONITOR.id]: answer, [GDIGRAB.id]: live },
+      statuses
+    })
+    const { screen, failures } = await startFirstLiveWindowsScreen([MONITOR, GDIGRAB], options)
+    assert.equal(screen, GDIGRAB)
+    assert.equal(failures.length, 1)
+    assert.match(failures[0], /^screen:dxgi:monitor:one: /)
+    assert.deepEqual(calls, [`start ${MONITOR.id}`, 'stop', `start ${GDIGRAB.id}`])
+  }
+})
+
+test('no screen that starts leaves every reason', async () => {
+  const { options } = scriptedScreens({
+    starts: { [MONITOR.id]: { state: 'failed', message: 'no duplication' } }
+  })
+  assert.deepEqual(await startFirstLiveWindowsScreen([MONITOR], options), {
+    screen: null,
+    failures: ['screen:dxgi:monitor:one: failed no duplication']
+  })
 })
 
 test('BMP preview liveness threshold is relaxed only for the hosted software renderer', () => {
