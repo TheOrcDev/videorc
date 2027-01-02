@@ -17,6 +17,7 @@ import { join, resolve } from 'node:path'
 import { launchDevApp, smokeAppIsGpui } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import { waitForOwnedTcpListener } from './lib/live-control-recycle-smoke.mjs'
+import { withoutPictureStops } from './lib/picture-stops.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import {
   isRetryableSmokeCommandError,
@@ -346,30 +347,12 @@ try {
       assert.equal(added.length, 1, 'the takeover import must publish exactly one takeover')
       return added[0]
     }
-    // Sample DURING the work (a decode and Lanczos scale may run): the
-    // compositor must keep publishing fresh frames the whole time.
-    async function withFrameContinuity(work) {
-      let finished = false
-      const running = Promise.resolve()
-        .then(work)
-        .finally(() => {
-          finished = true
-        })
-      const continuity = (async () => {
-        const until = Date.now() + 600
-        while (!finished || Date.now() < until) {
-          const status = await request(ws, 2000, 'compositor.status')
-          assert(
-            Number.isFinite(status.frameAgeMs) && status.frameAgeMs <= 250,
-            `Compositor frame became stale around a banner change: ${status.frameAgeMs}ms`
-          )
-          await sleep(50)
-        }
-      })()
-      const [result, check] = await Promise.allSettled([running, continuity])
-      if (result.status === 'rejected') throw result.reason
-      if (check.status === 'rejected') throw check.reason
-      return result.value
+    // A decode and a Lanczos scale may run: the picture must not stop for them.
+    function withFrameContinuity(work) {
+      return withoutPictureStops(work, {
+        readStats: () => request(ws, 2000, 'diagnostics.stats'),
+        during: 'around a banner change'
+      })
     }
   } finally {
     await request(ws, timeoutMs, 'session.stop').catch(() => {})

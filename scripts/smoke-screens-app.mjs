@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { waitForOwnedTcpListener } from './lib/live-control-recycle-smoke.mjs'
+import { withoutPictureStops } from './lib/picture-stops.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs'
@@ -333,32 +334,15 @@ try {
     }
     async function importFromAssets(path) {
       const oldIds = new Set((await request(ws, timeoutMs, 'screens.list')).map((s) => s.id))
-      let finished = false
-      const importing = requestSmokeCommand(
-        smoke,
-        'import-takeover-image',
-        { path },
-        { timeoutMs }
-      ).finally(() => {
-        finished = true
-      })
-      const continuity = (async () => {
-        while (!finished) {
-          // Sample DURING processing: before/after progress alone could hide
-          // a compositor that froze for the whole import and then recovered.
-          const status = await request(ws, 2000, 'compositor.status')
-          assert(
-            Number.isFinite(status.frameAgeMs) && status.frameAgeMs <= 250,
-            `Compositor frame became stale during import: ${status.frameAgeMs}ms`
-          )
-          await sleep(50)
+      // Watch DURING processing: before/after progress alone could hide a
+      // compositor that froze for the whole import and then recovered.
+      const rendered = await withoutPictureStops(
+        () => requestSmokeCommand(smoke, 'import-takeover-image', { path }, { timeoutMs }),
+        {
+          readStats: () => request(ws, 2000, 'diagnostics.stats'),
+          during: 'during import'
         }
-      })()
-      // Settle both owners before teardown, including an assertion failure.
-      const [importResult, continuityResult] = await Promise.allSettled([importing, continuity])
-      if (importResult.status === 'rejected') throw importResult.reason
-      if (continuityResult.status === 'rejected') throw continuityResult.reason
-      const rendered = importResult.value
+      )
       const added = (await request(ws, timeoutMs, 'screens.list')).filter((s) => !oldIds.has(s.id))
       assert.equal(added.length, 1, 'renderer import must publish exactly one takeover')
       assert(rendered.ids.includes(added[0].id), 'new takeover must render in Assets')

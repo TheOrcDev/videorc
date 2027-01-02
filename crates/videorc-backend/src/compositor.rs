@@ -1689,6 +1689,9 @@ struct CompositorLiveSources {
     pending_screen_change: Option<CompositorScreenSourceChange>,
     /// Plan 255: the last tick drew a camera on the main, simulcast or ISO scene.
     draws_camera: bool,
+    /// The same for the screen or window: a capture can run for the Studio
+    /// while no scene shows it.
+    draws_screen: bool,
     /// Plan 261 S2: the last published picture's inputs, to hold it while
     /// they do not change.
     unchanged: unchanged_tick::UnchangedTicks,
@@ -10157,6 +10160,10 @@ async fn run_synthetic_compositor_loop(
                     let frame_age_ms = if published.primary_published {
                         compositor_frame_age_ms(
                             &sources,
+                            DrawnSources {
+                                camera: live_sources.draws_camera,
+                                screen: live_sources.draws_screen,
+                            },
                             live_sources
                                 .last_screen_confirmed_at
                                 // A picture held from the target before is
@@ -10202,7 +10209,8 @@ async fn run_synthetic_compositor_loop(
                             gpu_command_wait_times_ms.clear();
                             gpu_total_times_ms.clear();
                             frame_store_publish_times_ms.clear();
-                            tick_gap_times_ms.clear();
+                            // The tick gaps stay for the next window: the one
+                            // that holds a stop must not vanish with it.
                             live_source_refresh_times_ms.clear();
                             preview_surface_progress_times_ms.clear();
                             compositor_status_progress_times_ms.clear();
@@ -10233,7 +10241,7 @@ async fn run_synthetic_compositor_loop(
                             gpu_command_wait_times_ms.clear();
                             gpu_total_times_ms.clear();
                             frame_store_publish_times_ms.clear();
-                            tick_gap_times_ms.clear();
+                            // The tick gaps stay, as above.
                             live_source_refresh_times_ms.clear();
                             preview_surface_progress_times_ms.clear();
                             compositor_status_progress_times_ms.clear();
@@ -13450,23 +13458,24 @@ fn publish_compositor_frame(
             || scene_accepts_source(simulcast_snapshot.as_ref(), key)
             || scene_accepts_source(iso_screen_snapshot.as_ref(), key)
     };
-    let (screen_frame, screen_frame_fetch_ms) =
-        if scene_needs_live_screen_frame(snapshot.as_ref(), active_image_source.as_ref())
+    let draws_screen =
+        scene_needs_live_screen_frame(snapshot.as_ref(), active_image_source.as_ref())
             || scene_needs_live_screen_frame(simulcast_snapshot.as_ref(), None)
-            || scene_needs_live_screen_frame(iso_screen_snapshot.as_ref(), None)
-        {
-            let screen_fetch_started_at = Instant::now();
-            (
-                if live_sources.screen_binding_verified {
-                    live_sources.latest_screen_frame(scene_names_adopted_screen)
-                } else {
-                    live_sources.last_screen_frame.clone()
-                },
-                screen_fetch_started_at.elapsed().as_secs_f64() * 1000.0,
-            )
-        } else {
-            (None, 0.0)
-        };
+            || scene_needs_live_screen_frame(iso_screen_snapshot.as_ref(), None);
+    live_sources.draws_screen = draws_screen;
+    let (screen_frame, screen_frame_fetch_ms) = if draws_screen {
+        let screen_fetch_started_at = Instant::now();
+        (
+            if live_sources.screen_binding_verified {
+                live_sources.latest_screen_frame(scene_names_adopted_screen)
+            } else {
+                live_sources.last_screen_frame.clone()
+            },
+            screen_fetch_started_at.elapsed().as_secs_f64() * 1000.0,
+        )
+    } else {
+        (None, 0.0)
+    };
     let mut timings = CompositorPublishTimings {
         source_fetch_ms: source_fetch_started_at.elapsed().as_secs_f64() * 1000.0,
         scene_snapshot_ms,
@@ -16363,15 +16372,30 @@ fn try_compositor_source_statuses(
     Some(sources)
 }
 
+/// The live sources some leg's picture shows.
+#[derive(Debug, Clone, Copy)]
+struct DrawnSources {
+    camera: bool,
+    screen: bool,
+}
+
 /// The oldest source of the picture. A still screen is as old as the
-/// capture's last word on it ([`content_current_at`]).
+/// capture's last word on it ([`content_current_at`]). A source that runs
+/// for the Studio while no scene shows it says nothing about the picture:
+/// nobody asks a still screen outside it for a last word, so it only ages
+/// (#3664).
 fn compositor_frame_age_ms(
     sources: &[CompositorSourceStatus],
+    drawn: DrawnSources,
     screen_confirmed_age_ms: Option<u64>,
     fallback: u64,
 ) -> u64 {
     sources
         .iter()
+        .filter(|source| match &source.kind {
+            CompositorSourceKind::Camera => drawn.camera,
+            CompositorSourceKind::Screen | CompositorSourceKind::Window => drawn.screen,
+        })
         .filter_map(|source| {
             let age = source.frame_age_ms?;
             Some(match (&source.kind, screen_confirmed_age_ms) {
@@ -35320,10 +35344,17 @@ mod tests {
             },
         ];
 
-        assert_eq!(compositor_frame_age_ms(&sources, None, 0), 130);
+        let age = |camera, screen, confirmed| {
+            compositor_frame_age_ms(&sources, DrawnSources { camera, screen }, confirmed, 7)
+        };
+        assert_eq!(age(true, true, None), 130);
         // A still screen the capture vouches for; one that hangs stays late.
-        assert_eq!(compositor_frame_age_ms(&sources, Some(20), 0), 42);
-        assert_eq!(compositor_frame_age_ms(&sources, Some(9_000), 0), 130);
+        assert_eq!(age(true, true, Some(20)), 42);
+        assert_eq!(age(true, true, Some(9_000)), 130);
+        // #3664: a source no scene shows is not part of the picture.
+        assert_eq!(age(true, false, None), 42);
+        assert_eq!(age(false, true, None), 130);
+        assert_eq!(age(false, false, None), 7);
     }
 
     fn test_stream_screen(id: &str) -> StreamScreen {
