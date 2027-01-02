@@ -374,6 +374,19 @@ pub(crate) enum DdagrabOutputError {
     NonDefaultAdapter,
 }
 
+impl DdagrabOutputError {
+    /// What the user reads. A monitor on another card is there: only FFmpeg
+    /// can't reach it, so "can't find it" would send them looking for a cable.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Lookup(_) => crate::recording::CHOSEN_SCREEN_NOT_FOUND_MESSAGE,
+            Self::NonDefaultAdapter => SCREEN_ON_ANOTHER_CARD_MESSAGE,
+        }
+    }
+}
+
+pub(crate) const SCREEN_ON_ANOTHER_CARD_MESSAGE: &str = "Videorc can't capture this screen right now, because it's connected to your computer's second graphics card. Restart Videorc and try again, or pick another screen in Sources.";
+
 /// What a capture opened its output with, and so what a display change can
 /// hand to another monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

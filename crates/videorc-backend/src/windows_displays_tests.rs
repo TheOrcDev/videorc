@@ -247,6 +247,16 @@ fn ddagrab_opens_only_the_first_adapters_outputs() {
         ddagrab_output_index(&second_gpu, saved(left())),
         Err(DdagrabOutputError::NonDefaultAdapter)
     );
+    // That monitor is there, and the words say so.
+    let refused = |now: &DisplaySnapshot| ddagrab_output_index(now, saved(left())).unwrap_err();
+    assert_eq!(
+        refused(&second_gpu).message(),
+        SCREEN_ON_ANOTHER_CARD_MESSAGE
+    );
+    assert_eq!(
+        refused(&attached(&[right()])).message(),
+        crate::recording::CHOSEN_SCREEN_NOT_FOUND_MESSAGE
+    );
 }
 
 #[test]

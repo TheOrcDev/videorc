@@ -7969,7 +7969,7 @@ mod windows {
                     "Refusing Windows FFmpeg ddagrab fallback because the chosen monitor is missing or on a non-default adapter"
                 );
                 let _ = startup_tx.send(NativeScreenStartup::SourceMissing(
-                    crate::recording::CHOSEN_SCREEN_NOT_FOUND_MESSAGE.to_string(),
+                    error.message().to_string(),
                 ));
                 return;
             }
