@@ -1,0 +1,38 @@
+# Never merged: an older profile opened by 0.40.6 and then by 0.40.7 on hosted Windows.
+name: Check 0.40.7 profile on hosted Windows
+on:
+  push:
+    branches: [check/0407-win-profile]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  profile:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Files
+        shell: bash
+        run: |
+          set -euo pipefail; . scripts/check-0407-profile/env; D="$(cygpath -u "$RUNNER_TEMP")/in"; mkdir -p "$D/new"
+          id=$(gh api "repos/$R/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$KIT\")|.assets[]|select(.name==\"kit-win.zip\")|.id")
+          gh api -H 'Accept: application/octet-stream' "repos/$R/releases/assets/$id" > "$D/kit-win.zip"; echo "$KIT_SHA  $D/kit-win.zip" | sha256sum -c - >/dev/null; 7z x -bd -o"$(cygpath -w "$D")\\kit" "$(cygpath -w "$D")\\kit-win.zip" >/dev/null
+          gh release download v0.40.6 -R "$R" -p Videorc-0.40.6-win-x64.exe -O "$D/old.exe"; echo "71976679aacefc3f1811de7aaccde63f0d9d617d00e2a3e9325ef9c6331769b2  $D/old.exe" | sha256sum -c - >/dev/null
+          NEW=none; if [ "$MODE" = candidate ]; then gh run download "$SIGN_RUN" -R "$R" -n "gpui-windows-signed-$SIGN_RUN-1" -D "$D/new"; echo "$NEW_SHA  $D/new/Videorc-0.40.7-win-x64.exe" | sha256sum -c - >/dev/null; NEW="$(cygpath -w "$D/new/Videorc-0.40.7-win-x64.exe")"; fi
+          echo "NEW=$NEW" >> "$GITHUB_ENV"; echo "files ok"
+      - name: Steps
+        shell: pwsh
+        run: '& "$env:RUNNER_TEMP\in\kit\run.ps1" "$env:RUNNER_TEMP\in\old.exe" $env:NEW 2>$null'
+      - name: Details, back into the private draft
+        if: always()
+        shell: bash
+        run: |
+          . scripts/check-0407-profile/env; f="$(cygpath -u "$RUNNER_TEMP")/prof/detail.zip"; [ -e "$f" ] || exit 0
+          id=$(gh api "repos/$R/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$KIT\")|.id")
+          curl -sf -o /dev/null -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/zip' --data-binary "@$f" "https://uploads.github.com/repos/$R/releases/$id/assets?name=detail-win-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip" && echo "details kept"
