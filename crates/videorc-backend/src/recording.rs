@@ -26552,6 +26552,9 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
         microphone_graph_gain: input_layout.microphone_graph_gain,
         microphone_is_linux_pulse: input_layout.microphone_is_linux_pulse,
     };
+    // The advance makes up for a stream leg's late first picture. Legs on one
+    // clock have no such lateness, so there it would put the sound early.
+    let advance_stream_audio = !legs_share_a_clock;
     let mut stream_routes = Vec::new();
     let mut uses_recording_stream_input = false;
     let mut uses_companion_stream_input = false;
@@ -26612,7 +26615,7 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
                 &stream_input_layout,
                 &params.audio,
                 target,
-                true,
+                advance_stream_audio,
                 recording_video_output,
                 video_fps,
             );
@@ -26630,7 +26633,7 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
             &stream_input_layout,
             &params.audio,
             target,
-            true,
+            advance_stream_audio,
             recording_video_output,
             stream_video.fps,
         );
@@ -54123,9 +54126,13 @@ mod tests {
 
     /// #3322: a D3D11 stream leg starts after the recording leg and both
     /// count from audio sample zero, so FFmpeg keeps the distance between
-    /// their timestamps. No other bridge's arguments change.
+    /// their timestamps, and no leg's sound is moved on top of that. No other
+    /// bridge's arguments change.
     #[test]
     fn split_output_stream_leg_keeps_its_distance_from_the_recording_only_on_d3d11() {
+        const IN_PLACE: &str = "aresample=async=1:first_pts=0,apad";
+        const ADVANCED: &str =
+            "atrim=start=0.130,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,apad";
         let mut params = base_params(true, true);
         params.output.video = VideoSettings {
             preset: VideoPreset::Record4k30,
@@ -54143,53 +54150,61 @@ mod tests {
         streaming.default_bitrate_kbps = 6000;
         params.streaming = Some(streaming.clone());
         let targets = stream_targets_from_streaming(&streaming).unwrap();
-        for (output, d3d11, isync) in [
-            (
-                EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
-                true,
-                Some("1"),
-            ),
-            (
-                EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
-                false,
-                None,
-            ),
-            (
-                EncoderBridgeVideoOutput::VideoToolboxH264MpegTs,
-                false,
-                None,
-            ),
-        ] {
-            let stream_output = recording_compositor_stream_output(&params, output)
-                .unwrap()
-                .expect("split stream output");
-            let args = bridge_compositor_split_output_ffmpeg_args_with_replay(
-                &CaptureInputs {
-                    video: VideoInput::TestPattern,
-                    camera_device_name: None,
-                    microphone: None,
-                },
-                &params,
-                Some(Path::new("/tmp/videorc-isync.mkv")),
-                &targets,
-                Path::new("/tmp/videorc-isync-recording"),
-                Path::new("/tmp/videorc-isync-stream"),
-                output,
-                stream_output,
-                d3d11,
-                None,
-            )
-            .unwrap();
-            assert_eq!(ffmpeg_inputs(&args)[1], "/tmp/videorc-isync-recording");
-            assert_eq!(
-                input_arg_value(&args, "/tmp/videorc-isync-stream", "-isync"),
-                isync,
-                "{output:?}"
-            );
-            assert_eq!(
-                args.iter().filter(|arg| *arg == "-isync").count(),
-                usize::from(isync.is_some())
-            );
+        // The second session streams horizontal and vertical: the horizontal
+        // leg shares the recording's picture.
+        for (params, targets) in [(params, targets), simulcast_split_params(true)] {
+            for (output, d3d11) in [
+                (
+                    EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+                    true,
+                ),
+                (
+                    EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+                    false,
+                ),
+                (EncoderBridgeVideoOutput::VideoToolboxH264MpegTs, false),
+            ] {
+                let stream_output = recording_compositor_stream_output(&params, output)
+                    .unwrap()
+                    .expect("split stream output");
+                let args = bridge_compositor_split_output_ffmpeg_args_with_replay(
+                    &CaptureInputs {
+                        video: VideoInput::TestPattern,
+                        camera_device_name: None,
+                        microphone: Some(MicrophoneInput::SessionPcm {
+                            fifo_path: PathBuf::from("/tmp/videorc-isync-audio.f32le"),
+                        }),
+                    },
+                    &params,
+                    Some(Path::new("/tmp/videorc-isync.mkv")),
+                    &targets,
+                    Path::new("/tmp/videorc-isync-recording"),
+                    Path::new("/tmp/videorc-isync-stream"),
+                    output,
+                    stream_output,
+                    d3d11,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(ffmpeg_inputs(&args)[1], "/tmp/videorc-isync-recording");
+                assert_eq!(
+                    input_arg_value(&args, "/tmp/videorc-isync-stream", "-isync"),
+                    d3d11.then_some("1"),
+                    "{output:?}"
+                );
+                assert_eq!(
+                    args.iter().filter(|arg| *arg == "-isync").count(),
+                    usize::from(d3d11)
+                );
+                let filters: Vec<&str> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "-af")
+                    .map(|pair| pair[1].as_str())
+                    .collect();
+                let mut expected = vec![IN_PLACE];
+                expected.resize(targets.len() + 1, if d3d11 { IN_PLACE } else { ADVANCED });
+                assert_eq!(filters, expected, "{output:?}, D3D11 {d3d11}");
+            }
         }
     }
 
