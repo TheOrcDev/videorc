@@ -2612,6 +2612,8 @@ mod runtime {
         /// sample release reported by the MFT may remove it, or the teardown
         /// of an encoder that has drained.
         retained_tickets: BTreeMap<u64, WindowsD3d11TextureLeaseTicket>,
+        /// `ProcessInput` has taken at least one input.
+        took_input: bool,
     }
 
     impl WindowsD3d11EncoderRuntime {
@@ -2674,6 +2676,12 @@ mod runtime {
     /// How long an accepted input may wait on the worker for the transform's
     /// input credit before it is released unsubmitted and counted dropped.
     const ENCODER_WORKER_CREDIT_WAIT: Duration = Duration::from_millis(250);
+    /// #3322: the session's audio starts at the first input's own time, so
+    /// that input may not be dropped while the take can still start. The
+    /// writer fails a take with no output sooner than this.
+    const ENCODER_WORKER_FIRST_CREDIT_WAIT: Duration =
+        crate::encoder_bridge::RAW_VIDEO_FIFO_STARTUP_PRIME_TIMEOUT
+            .saturating_add(Duration::from_millis(500));
     const ENCODER_WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
     /// Inputs are already bounded by the in-flight cap; this leaves room for
     /// a drain or shutdown command behind a full cap.
@@ -2840,6 +2848,40 @@ mod runtime {
                     timers: WindowsD3d11EncoderStageTimers::default(),
                 }),
             }
+        }
+
+        /// #3322 review: audio sample zero is the first input's own time. A
+        /// transform slow to issue its first credit must still get that
+        /// input; dropping it left all sound late by the gap to the next.
+        #[test]
+        fn windows_d3d11_encoder_worker_keeps_the_first_input_past_the_usual_credit_wait() {
+            let late_credit = ENCODER_WORKER_CREDIT_WAIT + Duration::from_millis(100);
+            let accepted_at = Instant::now();
+            assert!(wait_for_encoder_credit(
+                accepted_at,
+                false,
+                || accepted_at.elapsed() >= late_credit,
+                || false,
+            ));
+
+            // A later input still gives up after the usual wait, and the
+            // first one as soon as the encoder ends.
+            let accepted_at = Instant::now();
+            assert!(!wait_for_encoder_credit(
+                accepted_at,
+                true,
+                || false,
+                || false
+            ));
+            let waited = accepted_at.elapsed();
+            assert!(waited >= ENCODER_WORKER_CREDIT_WAIT, "{waited:?}");
+            assert!(waited < ENCODER_WORKER_FIRST_CREDIT_WAIT, "{waited:?}");
+            assert!(!wait_for_encoder_credit(
+                Instant::now(),
+                false,
+                || false,
+                || true
+            ));
         }
 
         /// #3116 review: Media Foundation takes an input, then the worker
@@ -3091,6 +3133,7 @@ mod runtime {
                             role,
                             encoder,
                             retained_tickets: BTreeMap::new(),
+                            took_input: false,
                         },
                         &worker_shared,
                         command_receiver,
@@ -3275,6 +3318,31 @@ mod runtime {
         state.timers.note_dropped_input();
     }
 
+    /// Polls until the transform issues an input credit. `false` when the
+    /// encoder ended, or the input's wait ran out: then it is dropped.
+    fn wait_for_encoder_credit(
+        accepted_at: Instant,
+        took_input: bool,
+        mut poll_for_credit: impl FnMut() -> bool,
+        ended: impl Fn() -> bool,
+    ) -> bool {
+        let wait = if took_input {
+            ENCODER_WORKER_CREDIT_WAIT
+        } else {
+            ENCODER_WORKER_FIRST_CREDIT_WAIT
+        };
+        let deadline = accepted_at + wait;
+        loop {
+            if poll_for_credit() {
+                return true;
+            }
+            if ended() || Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(ENCODER_WORKER_POLL_INTERVAL);
+        }
+    }
+
     fn worker_submit(
         generation: u64,
         runtime: &mut WindowsD3d11EncoderRuntime,
@@ -3301,20 +3369,20 @@ mod runtime {
         // Wait here, off the media thread, for the transform's input credit.
         // In its pipelined mode it rarely withholds one; in low-latency mode
         // (a live leg) it issues them one at a time.
-        let credit_deadline = submission.accepted_at + ENCODER_WORKER_CREDIT_WAIT;
-        while !runtime.encoder.has_input_credit() {
-            worker_poll(generation, runtime, shared);
-            if runtime.encoder.has_input_credit() {
-                break;
-            }
-            if shared.lock_state().error.is_some()
-                || shared.stop.load(AtomicOrdering::Acquire)
-                || Instant::now() >= credit_deadline
-            {
-                worker_drop_input(shared, submission);
-                return;
-            }
-            thread::sleep(ENCODER_WORKER_POLL_INTERVAL);
+        let took_input = runtime.took_input;
+        let credited = runtime.encoder.has_input_credit()
+            || wait_for_encoder_credit(
+                submission.accepted_at,
+                took_input,
+                || {
+                    worker_poll(generation, runtime, shared);
+                    runtime.encoder.has_input_credit()
+                },
+                || shared.lock_state().error.is_some() || shared.stop.load(AtomicOrdering::Acquire),
+            );
+        if !credited {
+            worker_drop_input(shared, submission);
+            return;
         }
         let WindowsD3d11EncoderWorkerSubmission {
             ticket,
@@ -3347,6 +3415,7 @@ mod runtime {
         match submitted {
             Ok(progress) => {
                 runtime.retained_tickets.insert(lease_id, ticket);
+                runtime.took_input = true;
                 {
                     let mut state = shared.lock_state();
                     state.accepted_inputs = state.accepted_inputs.saturating_add(1);
