@@ -310,6 +310,7 @@ mod secrets;
 mod served_page_palette;
 mod service_flags;
 mod session_audio;
+mod session_epoch;
 mod session_markers;
 mod session_ops;
 mod session_token;

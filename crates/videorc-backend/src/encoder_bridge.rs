@@ -54,6 +54,7 @@ use crate::protocol::{EncoderBridgeSyntheticParams, EncoderBridgeSyntheticResult
 use crate::recording_timeline::{BridgeStartupTrace, RecordingStartPhase};
 #[cfg(target_os = "windows")]
 use crate::scene_geometry::{PixelRect, SceneCrop, SceneMask};
+use crate::session_epoch::SessionEpoch;
 use crate::state::AppState;
 #[cfg(target_os = "macos")]
 use crate::video_toolbox_encoder::{
@@ -3028,7 +3029,7 @@ const MEDIA_FOUNDATION_FIRST_OUTPUT_POLL: Duration = Duration::from_millis(2);
 fn poll_media_foundation_first_access_unit(
     encoder: &mut MediaFoundationH264Encoder,
     fifo: &mut crate::fifo::WriteEnd,
-    ts_writer: &mut MpegTsH264Writer,
+    ts_writer: &mut MediaFoundationTsWriter,
     stop: &AtomicBool,
     until: Instant,
     zero_copy_frames: &mut u64,
@@ -3874,7 +3875,7 @@ struct RecordingStartBarrierState {
     /// stop waiting and say the same.
     failed: Option<String>,
     /// The take's epoch, set when the last leg is ready.
-    epoch: Option<Arc<OnceLock<Instant>>>,
+    epoch: Option<Arc<SessionEpoch>>,
 }
 
 impl RecordingStartBarrierState {
@@ -4099,7 +4100,7 @@ impl RecordingStartBarrier {
     fn prepared(
         &self,
         store: Option<CompositorFrameStore>,
-        epoch: &Arc<OnceLock<Instant>>,
+        epoch: &Arc<SessionEpoch>,
         stop: &AtomicBool,
     ) -> Result<(Instant, Option<FedCompositorFrame>)> {
         let deadline = Instant::now() + self.preparation_deadline();
@@ -4164,7 +4165,7 @@ pub fn start_synthetic_recording_bridge(
     diagnostics_context: EncoderBridgeDiagnosticsContext,
     // Set once at the bridge's first delivered frame: the shared session epoch the
     // audio FIFO writer aligns to (Studio Shell And Live Control Plan, slice A2).
-    video_epoch: Arc<OnceLock<Instant>>,
+    video_epoch: Arc<SessionEpoch>,
     start_barrier: Option<Arc<RecordingStartBarrier>>,
     // Plan 218 S3b: how long FFmpeg deliberately holds each stream frame to
     // interleave it with the later audio (`stream_queue_allowance_ms` in
@@ -4514,7 +4515,7 @@ struct SyntheticRecordingWriterParams {
     low_latency: bool,
     diagnostics_tx: watch::Sender<Option<EncoderBridgeWriterEvent>>,
     diagnostics_context: EncoderBridgeDiagnosticsContext,
-    video_epoch: Arc<OnceLock<Instant>>,
+    video_epoch: Arc<SessionEpoch>,
     start_barrier: Option<Arc<RecordingStartBarrier>>,
     /// Plan 218 S3b: FFmpeg's deliberate interleave hold on this stream's
     /// frames; zero for a recording.
@@ -4836,9 +4837,10 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
             None,
             Some(encoder),
             Some(fifo),
-            Some(MpegTsH264Writer::new()),
+            Some(MediaFoundationTsWriter::new(&video_epoch)),
         )
     } else {
+        video_epoch.keep_sleeps();
         (
             Some(RawVideoFifoWriter::start(
                 fifo,
@@ -8854,7 +8856,7 @@ struct WindowsD3d11RecordingWriterParams {
     startup_ready_tx: Option<oneshot::Sender<std::result::Result<(), String>>>,
     diagnostics_tx: watch::Sender<Option<EncoderBridgeWriterEvent>>,
     diagnostics_context: EncoderBridgeDiagnosticsContext,
-    video_epoch: Arc<OnceLock<Instant>>,
+    video_epoch: Arc<SessionEpoch>,
     /// #3116: the recording (or shared) leg feeds the session's
     /// [`crate::diagnostics::RECORDING_FRAME_ACCOUNTING`], as the CPU
     /// writer does; a dedicated stream writer must not count twice.
@@ -8999,7 +9001,7 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
     let mut output_frames = 0_u64;
     let mut output_bytes = 0_u64;
     let mut fifo_write_times_ms = Vec::with_capacity(128);
-    let mut ts_writer = MpegTsH264Writer::new();
+    let mut ts_writer = MediaFoundationTsWriter::new(&video_epoch);
     let mut pressure_skips = 0_u64;
     // Closed windows; the open one is added when a snapshot is sent.
     let mut totals = WindowsD3d11WriterTotals::default();
@@ -9710,7 +9712,7 @@ fn scheduled_windows_d3d11_time_100ns(frame_index: u64, fps: u32) -> i64 {
 fn write_windows_d3d11_encoder_progress<W: StdWrite>(
     progress: WindowsD3d11EncoderProgress,
     sink: &mut W,
-    ts_writer: &mut MpegTsH264Writer,
+    ts_writer: &mut MediaFoundationTsWriter,
     stop: &AtomicBool,
     output_frames: &mut u64,
     output_bytes: &mut u64,
@@ -9812,12 +9814,30 @@ fn io_error_message_is_downstream_closed(message: &str) -> bool {
         || message.contains("unexpected eof")
 }
 
+/// The MPEG-TS a Media Foundation writer feeds FFmpeg, without the sleeps that
+/// are cut from the take.
+#[cfg(target_os = "windows")]
+struct MediaFoundationTsWriter {
+    ts: MpegTsH264Writer,
+    cuts: crate::session_epoch::PictureCuts,
+}
+
+#[cfg(target_os = "windows")]
+impl MediaFoundationTsWriter {
+    fn new(epoch: &Arc<SessionEpoch>) -> Self {
+        Self {
+            ts: MpegTsH264Writer::new(),
+            cuts: crate::session_epoch::PictureCuts::join(epoch.clone()),
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
 fn write_media_foundation_frames<W: StdWrite>(
     frames: Vec<MediaFoundationEncodedFrame>,
     sink: &mut W,
-    ts_writer: &mut MpegTsH264Writer,
+    ts_writer: &mut MediaFoundationTsWriter,
     stop: &AtomicBool,
     zero_copy_frames: &mut u64,
     output_frames: &mut u64,
@@ -9826,11 +9846,14 @@ fn write_media_foundation_frames<W: StdWrite>(
     mut frame_written: impl FnMut(i64),
 ) -> io::Result<()> {
     for frame in frames {
-        let pts_90khz = timing_to_90khz(frame.pts_100ns, 10_000_000).ok_or_else(|| {
+        let placed_at = ts_writer.cuts.place(frame.pts_100ns, Instant::now());
+        let pts_90khz = timing_to_90khz(placed_at, 10_000_000).ok_or_else(|| {
             io::Error::other("Media Foundation frame timing cannot be mapped to MPEG-TS PTS")
         })?;
         let mut packetized = Vec::with_capacity(frame.bytes.len().saturating_add(564));
-        ts_writer.write_h264_access_unit(&mut packetized, pts_90khz, &frame.bytes)?;
+        ts_writer
+            .ts
+            .write_h264_access_unit(&mut packetized, pts_90khz, &frame.bytes)?;
         let write_started_at = Instant::now();
         write_all_until(
             sink,
@@ -11703,7 +11726,7 @@ mod tests {
         let fifo_path =
             std::env::temp_dir().join(format!("videorc-d3d11-epoch-{}", uuid::Uuid::new_v4()));
         let stop = Arc::new(AtomicBool::new(false));
-        let video_epoch = Arc::new(OnceLock::new());
+        let video_epoch = Arc::new(SessionEpoch::new());
         if let Some(zero) = audio_zero {
             video_epoch.set(zero).unwrap();
         }
@@ -16717,7 +16740,7 @@ mod tests {
             );
         }
         let barrier = RecordingStartBarrier::new(2, Some(primary.clone()), 30, 0, None);
-        let epoch = Arc::new(OnceLock::new());
+        let epoch = Arc::new(SessionEpoch::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std_mpsc::channel();
         let worker_barrier = barrier.clone();
@@ -16828,7 +16851,7 @@ mod tests {
             std::array::from_fn(|role| stores.get(role)?.lock().unwrap().latest()),
         ));
         let barrier = RecordingStartBarrier::new(5, Some(combined), 30, 0, Some(iso.clone()));
-        let epoch = Arc::new(OnceLock::new());
+        let epoch = Arc::new(SessionEpoch::new());
         let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // The cameras' threads first: the order they start in must not matter.
         let workers: Vec<_> = stores
@@ -16894,7 +16917,7 @@ mod tests {
                             anyhow::ensure!(place != failing, "the driver is gone");
                             Ok(())
                         })?;
-                        barrier.prepared(Some(store), &Arc::new(OnceLock::new()), &stop)?;
+                        barrier.prepared(Some(store), &Arc::new(SessionEpoch::new()), &stop)?;
                         Ok(())
                     })
                 })

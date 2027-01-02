@@ -31,6 +31,7 @@ use crate::protocol::{
     OutputSettings, SeparateSourceRecordingsSettings, SourceSelection, StartSessionParams,
     VideoSettings,
 };
+use crate::session_epoch::SessionEpoch;
 use crate::source_audio_tap::{SourceAudioTap, SourceAudioTaps};
 #[cfg(target_os = "linux")]
 use crate::source_iso_linux::{LinuxFileWriter, LinuxFiles, MainRecording};
@@ -925,7 +926,7 @@ pub struct SourceIsoRuntime {
     ffmpeg_path: String,
     fps: u32,
     track_shift_ms: i32,
-    epoch: Arc<std::sync::OnceLock<Instant>>,
+    epoch: Arc<SessionEpoch>,
     keep_original_media: bool,
     stop: Arc<std::sync::atomic::AtomicBool>,
     stop_at: Arc<std::sync::OnceLock<Instant>>,
@@ -973,7 +974,7 @@ pub struct SourceIsoStartParams<'a> {
     #[cfg(target_os = "linux")]
     pub(crate) linux_encoder: &'a crate::recording::ResolvedFfmpegH264Encoder,
     pub frame_stores: CompositorSourceIsoFrameStores,
-    pub video_epoch: Arc<std::sync::OnceLock<Instant>>,
+    pub video_epoch: Arc<SessionEpoch>,
     pub bitrate_kbps: u32,
     /// The Media Foundation input topology Combined's hardware probe settled
     /// on (plan 065 B2: some Intel Quick Sync encoders pass only with
@@ -1705,6 +1706,18 @@ fn source_iso_short_end(
     (end < ended_at).then(|| (frames, end.saturating_duration_since(epoch)))
 }
 
+/// The same end in the file itself, which has no sleep that was cut from the
+/// take ([`SessionEpoch`]).
+fn source_iso_file_end(
+    epoch: &SessionEpoch,
+    fps: u32,
+    (frames, elapsed): (u64, Duration),
+) -> Option<(u64, Duration)> {
+    let in_file = epoch.file_time(*epoch.get()? + elapsed)?;
+    let cut = (elapsed - in_file).as_nanos() * u128::from(fps) / 1_000_000_000;
+    Some((frames.saturating_sub(cut as u64), in_file))
+}
+
 /// Waits for the bus to bring the file's sound up to its end. Also over when
 /// the bus has ended: [`SourceAudioTap::missing_at_end`] then says what never
 /// came. The bus has a limit of its own after Stop and says so when it ends,
@@ -1841,7 +1854,7 @@ async fn supervise_role(
     taps: Arc<SourceAudioTaps>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     stop_at: Arc<std::sync::OnceLock<Instant>>,
-    epoch: Arc<std::sync::OnceLock<Instant>>,
+    epoch: Arc<SessionEpoch>,
     fps: u32,
     track_shift_ms: i32,
     ffmpeg_path: &str,
@@ -1953,14 +1966,19 @@ async fn supervise_role(
                     "a separate source file was shed: one encoder fell too far behind the others"
                 );
             }
+            let in_file = epoch
+                .get()
+                .map(|origin| (frames, boundary.saturating_duration_since(*origin)))
+                .and_then(|end| source_iso_file_end(&epoch, fps, end))
+                .map_or(frames, |(frames, _)| frames);
             let early = report_early_end(
                 state,
                 session_id,
                 &writer.name,
-                frames,
+                in_file,
                 fps,
-                boundary,
-                stop_at.get().copied(),
+                epoch.without_sleeps(boundary).unwrap_or(boundary),
+                stop_at.get().and_then(|stop| epoch.without_sleeps(*stop)),
                 !stop.load(std::sync::atomic::Ordering::Acquire),
             );
             ended_at = Some(boundary);
@@ -2051,11 +2069,12 @@ async fn supervise_role(
     let failure_reported = failure.is_some();
     #[cfg(test)]
     test_trace_teardown(session_id, writer.file, "boundary-observed");
-    let elapsed = epoch.get().map(|epoch| {
-        ended_at
-            .unwrap_or_else(Instant::now)
-            .saturating_duration_since(*epoch)
-    });
+    // Where a file ends is compared with Stop as the file has it: a sleep that
+    // was cut is not missing from it.
+    let stop_in_file = || epoch.without_sleeps(*stop_at.get()?);
+    // A sleep that no writer of this take has noticed yet is cut as well.
+    epoch.look(Instant::now());
+    let elapsed = epoch.file_time(ended_at.unwrap_or_else(Instant::now));
     let mut duration_ms = elapsed.map(|elapsed| elapsed.as_millis() as i64);
     // How far the file's picture goes, once every encoder has stopped.
     let mut file_elapsed = elapsed;
@@ -2088,7 +2107,8 @@ async fn supervise_role(
         .map(EncoderBridgeRecordingSession::source_iso_shed_reader);
     let short_end = || {
         let (origin, ended_at) = epoch.get().copied().zip(ended_at)?;
-        source_iso_short_end(kept_frames.as_ref()?(), fps, origin, ended_at)
+        let end = source_iso_short_end(kept_frames.as_ref()?(), fps, origin, ended_at)?;
+        source_iso_file_end(&epoch, fps, end)
     };
     // The bus intentionally trails capture by its playout delay. Keep this
     // role's tap open until the real samples covering its source boundary have
@@ -2151,7 +2171,7 @@ async fn supervise_role(
             if matches!(early_end, None | Some(SourceIsoEarlyEnd::JustBeforeStop))
                 && let Some(origin) = epoch.get().copied()
             {
-                let (end, stop) = (origin + elapsed, stop_at.get().copied());
+                let (end, stop) = (origin + elapsed, stop_in_file());
                 let name = &writer.name;
                 let early =
                     report_early_end(state, session_id, name, frames, fps, end, stop, false);
@@ -2239,7 +2259,7 @@ async fn supervise_role(
             && let Some(origin) = epoch.get().copied()
         {
             let sound = elapsed.saturating_sub(Duration::from_millis(missing.frames() / 48));
-            let (end, stop) = (origin + sound, stop_at.get().copied());
+            let (end, stop) = (origin + sound, stop_in_file());
             // Up to half a second nobody hears, so the log above is enough.
             if shed_or_just_before_stop(end, stop) == SourceIsoEarlyEnd::Shed {
                 let frames = (sound.as_millis() as u64 * u64::from(fps) / 1_000).max(1);
@@ -3214,7 +3234,7 @@ echo "$(stat -Lc %s "${{last#file:}}")" | awk '{{ printf "{{\"format\":{{\"durat
                 fps: 30,
                 ..params.output.video.clone()
             };
-            let video_epoch = Arc::new(std::sync::OnceLock::new());
+            let video_epoch = Arc::new(SessionEpoch::new());
             let mut guard = start_source_iso_writers(
                 SourceIsoStartParams {
                     state: &state,
@@ -3505,6 +3525,8 @@ echo "videorc-iso-in=0" >&2"#;
             };
             let origin = Instant::now();
             let set = |at: Instant| Arc::new(std::sync::OnceLock::from(at));
+            let started = Arc::new(SessionEpoch::new());
+            started.set(origin).unwrap();
             let role = supervise_role(
                 writer,
                 &state,
@@ -3515,7 +3537,7 @@ echo "videorc-iso-in=0" >&2"#;
                     Some(stop) => set(origin + Duration::from_millis(stop)),
                     None => Arc::default(),
                 },
-                set(origin),
+                started,
                 30,
                 track_shift_ms,
                 &directory.join("ffmpeg").display().to_string(),
@@ -3678,6 +3700,47 @@ echo "videorc-iso-in=0" >&2"#;
         // It recorded to the end, or it has no picture.
         assert_eq!(source_iso_short_end(None, 30, epoch, stop), None);
         assert_eq!(source_iso_short_end(Some(0), 30, epoch, stop), None);
+    }
+
+    /// #3632: a separate file of a take that slept needs sound for what is in
+    /// it, not for the sleep as well.
+    #[test]
+    fn a_file_is_as_long_as_its_take_without_the_sleep_that_was_cut() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let epoch = SessionEpoch::new();
+        epoch.set(start).unwrap();
+        epoch.join_picture();
+        // 10 s, 600 s asleep, 10 s.
+        for seconds in [0, 10, 610, 620] {
+            epoch.look(at(seconds));
+        }
+        let elapsed = epoch.file_time(at(620)).unwrap();
+        assert_eq!(elapsed, Duration::from_secs(20));
+        assert_eq!(source_iso_file_sound_frames(elapsed, 0), 960_000);
+        // Its encoder stopped a second before Stop.
+        let end = source_iso_short_end(Some(619 * 30), 30, start, at(620)).unwrap();
+        let (frames, elapsed) = source_iso_file_end(&epoch, 30, end).unwrap();
+        assert_eq!((frames, elapsed), (19 * 30, Duration::from_secs(19)));
+        // Its last picture is from just before waking up, and Stop came right
+        // after: that is no file that ended early.
+        let stop = at(610) + Duration::from_millis(200);
+        let last = at(610) - Duration::from_millis(10);
+        let (end, stop) = (epoch.without_sleeps(last), epoch.without_sleeps(stop));
+        assert_eq!(
+            shed_or_just_before_stop(end.unwrap(), stop),
+            SourceIsoEarlyEnd::JustBeforeStop
+        );
+        // One that ended a whole second before Stop did.
+        assert_eq!(
+            shed_or_just_before_stop(start + elapsed, epoch.without_sleeps(at(620))),
+            SourceIsoEarlyEnd::Shed
+        );
+        // Without a sleep nothing changes.
+        let awake = SessionEpoch::new();
+        awake.set(start).unwrap();
+        let end = (125, Duration::from_nanos(4_166_666_666));
+        assert_eq!(source_iso_file_end(&awake, 30, end), Some(end));
     }
 
     /// A muxer that dies closes the sound pipe too. Its exit code still fails

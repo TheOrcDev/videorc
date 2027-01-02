@@ -2613,7 +2613,7 @@ pub struct ActiveRecording {
     pub started_at: String,
     /// First authoritative video-content instant for encoder-bridge sessions.
     /// Captions use it to align cues when the user opts in after capture began.
-    capture_epoch: Arc<std::sync::OnceLock<Instant>>,
+    capture_epoch: Arc<crate::session_epoch::SessionEpoch>,
     /// Monotonic fallback for legacy paths that do not publish a video epoch.
     capture_started_fallback: Instant,
     /// W50: set for a take that started with camera and screen off, with the
@@ -2963,7 +2963,7 @@ pub(crate) fn test_active_recording_stub(session_id: &str) -> ActiveRecording {
         stream_url: None,
         ffmpeg_path: "test-ffmpeg".to_string(),
         started_at: Utc::now().to_rfc3339(),
-        capture_epoch: Arc::new(std::sync::OnceLock::new()),
+        capture_epoch: Arc::new(crate::session_epoch::SessionEpoch::new()),
         capture_started_fallback: Instant::now(),
         voice_take: None,
         _display_grab: None,
@@ -6176,8 +6176,8 @@ async fn start_session_with_timeline(
     // delivered video frame, and the audio FIFO writer trims everything captured
     // before that instant — so audio and video content start together regardless of
     // how long the video pipeline takes to warm up at a given resolution.
-    let video_epoch: std::sync::Arc<std::sync::OnceLock<Instant>> =
-        std::sync::Arc::new(std::sync::OnceLock::new());
+    // A sleep too long to keep is cut from both, by the same record.
+    let video_epoch = std::sync::Arc::new(crate::session_epoch::SessionEpoch::new());
     let encoder_bridge_fifo = if use_encoder_bridge {
         let fifo_path = recording_encoder_bridge_fifo_path(&session_id);
         create_recording_encoder_bridge_fifo(&fifo_path)?;
@@ -26660,8 +26660,9 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
 /// through the silence it takes no pictures, and a picture that cannot get
 /// into the pipe for 2 s (`MEDIA_FOUNDATION_FIFO_WRITE_HARD_TIMEOUT`) ends the
 /// output: on half a core at 50 Mbit/s a 10 minute gap already takes 1.6 s
-/// (review of #3633). Past 5 minutes the gap is closed as before.
-const BRIDGE_KEPT_GAP_SECONDS: u32 = 300;
+/// (review of #3633). A longer sleep never gets here: it is cut from picture and
+/// sound alike ([`crate::session_epoch`]).
+pub(crate) const BRIDGE_KEPT_GAP_SECONDS: u32 = 300;
 
 pub(crate) fn bridge_ffmpeg_base_args() -> Vec<String> {
     vec![
@@ -45127,7 +45128,7 @@ mod tests {
             stream_url: None,
             ffmpeg_path: "test-ffmpeg".to_string(),
             started_at: Utc::now().to_rfc3339(),
-            capture_epoch: Arc::new(std::sync::OnceLock::new()),
+            capture_epoch: Arc::new(crate::session_epoch::SessionEpoch::new()),
             capture_started_fallback: Instant::now(),
             voice_take: None,
             _display_grab: None,
@@ -58846,7 +58847,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             stream_url: None,
             ffmpeg_path: "test-ffmpeg".to_string(),
             started_at: Utc::now().to_rfc3339(),
-            capture_epoch: Arc::new(std::sync::OnceLock::new()),
+            capture_epoch: Arc::new(crate::session_epoch::SessionEpoch::new()),
             capture_started_fallback: Instant::now(),
             voice_take: None,
             _display_grab: None,

@@ -18,12 +18,13 @@
 use std::f64::consts::TAU;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::audio::{NATIVE_AUDIO_CHANNELS, NATIVE_AUDIO_SAMPLE_RATE};
+use crate::session_epoch::SessionEpoch;
 
 /// The tone FFmpeg's `sine=frequency=880` source produced, at its default
 /// 1/8 amplitude, so retained control evidence stays comparable.
@@ -48,10 +49,7 @@ pub(crate) struct IncidentToneWriter {
 }
 
 impl IncidentToneWriter {
-    pub(crate) fn spawn(
-        path: PathBuf,
-        video_epoch: Option<Arc<OnceLock<Instant>>>,
-    ) -> io::Result<Self> {
+    pub(crate) fn spawn(path: PathBuf, video_epoch: Option<Arc<SessionEpoch>>) -> io::Result<Self> {
         let abandon = Arc::new(AtomicBool::new(false));
         let thread_abandon = abandon.clone();
         thread::Builder::new()
@@ -73,7 +71,7 @@ impl Drop for IncidentToneWriter {
 
 fn run(
     path: &Path,
-    video_epoch: Option<Arc<OnceLock<Instant>>>,
+    video_epoch: Option<Arc<SessionEpoch>>,
     abandon: &AtomicBool,
 ) -> io::Result<()> {
     let mut file = crate::fifo::open_audio_writer(
