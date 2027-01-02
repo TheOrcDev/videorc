@@ -103,6 +103,30 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Cache pinned macOS FFmpeg
+        # Only main saves it (the step after the build). PRs and dispatch
+        # branches restore main's staged bundle instead of filling GitHub's
+        # 10 GB repo cache limit and evicting main's Rust caches.
+        id: macos-ffmpeg
+        uses: actions/cache/restore@v4
+        with:
+          path: vendor/ffmpeg/current
+          key: macos-ffmpeg-${{ runner.arch }}-${{ hashFiles('scripts/build-ffmpeg-macos.sh', 'scripts/build-openssl-macos.sh', 'scripts/patches/avfoundation-capture-clock.patch', 'scripts/lib/macos-minos.mjs') }}
+
+      - name: Build pinned macOS FFmpeg
+        # Same LGPL + static OpenSSL bundle macOS packaging ships. Reuses a
+        # restored vendor/ffmpeg/current in ~1 s after checking minos, OpenSSL's
+        # licence, and the AVFoundation capture-clock patch.
+        timeout-minutes: 20
+        run: pnpm ffmpeg:build:macos
+
+      - name: Cache pinned macOS FFmpeg for later runs (main only)
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.macos-ffmpeg.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: vendor/ffmpeg/current
+          key: ${{ steps.macos-ffmpeg.outputs.cache-primary-key }}
+
       - name: Mac update feed script tests
         # The tests that make the update zip and its feed need macOS (ditto,
         # plutil, lipo). The Node logic tests run on Linux and Windows, where
@@ -113,6 +137,19 @@ jobs:
           set -o pipefail
           pnpm --silent test:mac-update-feed | tee "$RUNNER_TEMP/mac-update-feed.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/mac-update-feed.tap"
+
+      - name: Mac FFmpeg stop-hang-trap script test
+        # stop-hang-trap.test.mjs has a macOS-only test that spawns a real
+        # FFmpeg blocked on a named pipe and samples it. Skipped on Linux and
+        # Windows, so run it here with the pinned FFmpeg and require zero skips.
+        timeout-minutes: 5
+        env:
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
+          VIDEORC_REQUIRE_FFMPEG: '1'
+        run: |
+          set -o pipefail
+          node --test --test-reporter=tap scripts/lib/stop-hang-trap.test.mjs | tee "$RUNNER_TEMP/mac-stop-hang-trap.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/mac-stop-hang-trap.tap"
 
       - name: Install cargo-audit
         # Fetch the prebuilt binary from GitHub releases instead of building it
@@ -172,13 +209,48 @@ jobs:
         run: brew install srt
 
       - name: Test
-        # Needs no capture devices. This runner has no FFmpeg: the tests that
-        # need one and are not #[ignore]d print a SKIP line and count as passed
-        # here. The Linux and Windows gates run them with the pinned FFmpeg.
-        timeout-minutes: 15
+        # Needs no capture devices. Runs with the pinned macOS FFmpeg built
+        # above; a missing FFmpeg or required encoder fails instead of skipping.
+        timeout-minutes: 25
         env:
           VIDEORC_REQUIRE_LIBSRT: '1'
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
+          VIDEORC_REQUIRE_FFMPEG: '1'
         run: cargo test -p videorc-backend
+
+      - name: Long FFmpeg tests (run by name)
+        # Same #[ignore]d recording/export/repair/clip FFmpeg tests linux.yml
+        # runs by name, now against the pinned macOS FFmpeg. Some start plain
+        # `ffmpeg` and `ffprobe`, so the pinned ones go on PATH. A renamed test,
+        # or one that cannot run, fails this step.
+        timeout-minutes: 10
+        env:
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/current/bin/ffmpeg
+          VIDEORC_REQUIRE_FFMPEG: '1'
+        run: |
+          set -o pipefail
+          export PATH="$GITHUB_WORKSPACE/vendor/ffmpeg/current/bin:$PATH"
+          cargo test -p videorc-backend --bin videorc-backend -- --ignored --exact --nocapture \
+            live_pipeline::tests::pipeline_runs_and_applies_a_live_edit \
+            live_render::tests::fake_recording_encodes_a_moving_source \
+            live_render::tests::capture_composite_encode_pipeline_applies_a_live_edit \
+            live_render::tests::two_source_capture_composite_encode_pipeline \
+            recording::tests::an_unindexed_interrupted_take_is_recovered_as_a_playable_mp4 \
+            recording::tests::camera_look_ffmpeg_lut_agrees_with_float_law \
+            recording::tests::plan200_real_export_has_chapters_and_one_timecode_per_take \
+            recording::tests::plan200_real_export_has_equal_frame_durations \
+            recording::tests::quick_sync_probe_shape_opens_its_tee_output_on_a_real_ffmpeg \
+            recording::tests::real_ffmpeg_export_creates_absent_child_and_rejects_preexisting_output \
+            recording::tests::real_ffmpeg_microphone_eof_keeps_video_as_the_output_clock \
+            recording::tests::the_scene_canvas_is_black_and_follows_the_capture \
+            repair::tests::gate_leaves_a_long_hole_and_fills_short_ones \
+            repair::tests::gate_passes_a_clean_recording \
+            repair::tests::gate_repairs_a_one_sided_recording \
+            repair::tests::repairs_a_one_sided_recording_end_to_end \
+            replay_buffer::runtime_tests::real_ffmpeg_clip_keeps_every_frame_at_segment_joins \
+            replay_buffer::runtime_tests::real_ffmpeg_ring_saves_a_probed_replay_with_a_library_row \
+            session_ops::tests::real_ffmpeg_mov_import_stays_quicktime_and_probes 2>&1 | tee "$RUNNER_TEMP/macos-ffmpeg-tests.log"
+          grep -q 'test result: ok\. 19 passed' "$RUNNER_TEMP/macos-ffmpeg-tests.log"
 
       - name: Videorc Camera extension build and Swift tests
         # Plan 214: without this the Swift extension first compiles inside a

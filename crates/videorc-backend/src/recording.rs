@@ -39531,6 +39531,12 @@ mod tests {
     #[ignore = "spawns ffmpeg; run on recording-studio hosts"]
     async fn quick_sync_probe_shape_opens_its_tee_output_on_a_real_ffmpeg() {
         let ffmpeg = crate::ffmpeg::default_ffmpeg_path();
+        let Some(encoder) = crate::repair::probe_repair_encoder(&ffmpeg) else {
+            crate::ffmpeg::for_tests::skip(
+                "quick_sync_probe_shape_opens_its_tee_output_on_a_real_ffmpeg: FFmpeg has no H.264 encoder",
+            );
+            return;
+        };
         let video = VideoSettings {
             width: 320,
             height: 180,
@@ -39542,7 +39548,24 @@ mod tests {
             .position(|arg| arg == "-c:v")
             .expect("probe names its encoder")
             + 1;
-        args[codec] = "libopenh264".to_string();
+        args[codec] = encoder.ffmpeg_name().to_string();
+        if encoder == crate::repair::RepairVideoEncoder::H264VideoToolbox {
+            // Strip QSV-only options and allow software VideoToolbox on headless VMs.
+            for flag in ["-preset", "-async_depth"] {
+                if let Some(pos) = args.iter().position(|arg| arg == flag) {
+                    args.drain(pos..pos + 2);
+                }
+            }
+            let after_codec = args
+                .iter()
+                .position(|arg| arg == "-c:v")
+                .expect("probe names its encoder")
+                + 2;
+            args.splice(
+                after_codec..after_codec,
+                ["-allow_sw".to_string(), "1".to_string()],
+            );
+        }
         if let Some(pix_fmt) = args.iter().position(|arg| arg == "-pix_fmt") {
             args[pix_fmt + 1] = "yuv420p".to_string();
         }
