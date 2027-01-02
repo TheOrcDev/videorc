@@ -23,8 +23,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use compact::Compacted;
-
 use crate::banners::{
     BannerUpdate, NewBanner, REFUSAL_FOUR_SHOWING, REFUSAL_TOO_MANY, banner_image_file_name,
     banner_thumbnail_file_name,
@@ -175,8 +173,7 @@ pub(crate) const STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY: &str =
     "stored_stream_credentials_scrubbed";
 
 /// Written once the file itself holds no old copy of those credentials: after
-/// the `VACUUM` and a checkpoint that completed ([`compact`]). Until then it
-/// is tried again.
+/// the `VACUUM` and a checkpoint that completed ([`compact`]).
 pub(crate) const STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY: &str =
     "stored_stream_credentials_purged";
 
@@ -2012,10 +2009,11 @@ fn enable_write_ahead_log(conn: &Connection, path: &Path) {
 }
 
 impl Database {
-    /// `file_opened` runs once the file is open and in WAL mode, before the
-    /// schema: a start-up step of its own, so that on a slow disk neither
-    /// half has to fit the supervisor's stall limit together with the other.
-    pub fn open_default(file_opened: impl FnOnce()) -> Result<Self> {
+    /// `step_ended` runs once the file is open and in WAL mode, before the
+    /// schema, and around a rebuild of the file ([`compact`]): start-up steps
+    /// of their own, so that on a slow disk none of them has to fit the
+    /// supervisor's stall limit together with another.
+    pub fn open_default(mut step_ended: impl FnMut(&'static str)) -> Result<Self> {
         let path = default_database_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -2025,13 +2023,13 @@ impl Database {
         let conn = Connection::open(&path)
             .with_context(|| format!("Could not open SQLite database {}", path.display()))?;
         enable_write_ahead_log(&conn, &path);
-        file_opened();
+        step_ended("database file");
         let database = Self {
             conn: Arc::new(Mutex::new(conn)),
             path,
             busy: BusyClock::of_process().clone(),
         };
-        database.migrate()?;
+        database.migrate_in_steps(&mut step_ended)?;
         if let Err(error) = database.recover_cloud_recording_library() {
             tracing::warn!("Cloud Library recovery deferred: {error}");
         }
@@ -9322,7 +9320,12 @@ impl Database {
     /// disk busy, that was a minute or more of a first start, and past 90 s
     /// the supervisor ended the engine as hung in the middle of it. One transaction waits
     /// once, and a start cut off leaves the database as it was.
+    #[cfg(test)]
     fn migrate(&self) -> Result<()> {
+        self.migrate_in_steps(&mut |_| {})
+    }
+
+    fn migrate_in_steps(&self, step_ended: &mut dyn FnMut(&'static str)) -> Result<()> {
         let mut conn = self.lock()?;
         // SQLite ignores this one inside a transaction.
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -9355,11 +9358,7 @@ impl Database {
             );
         }
         // One rebuild for both, after both.
-        match compact::compact_at_open(&conn, &self.path) {
-            Ok(Compacted::NotNeeded | Compacted::Done) => {}
-            Ok(left) => tracing::info!("The library file is rebuilt later: {left:?}"),
-            Err(error) => tracing::warn!("The library file was not rebuilt: {error:#}"),
-        }
+        compact::compact_at_open(&conn, &self.path, step_ended);
         Ok(())
     }
 
@@ -13293,6 +13292,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use super::compact::Compacted;
     use crate::test_temp_dir::TestTempDir;
 
     use crate::live_chat::{
@@ -14834,8 +14834,14 @@ mod tests {
     /// What an open does for the stored credentials.
     fn scrub_and_compact(conn: &mut Connection) -> Compacted {
         scrub_stored_stream_credentials_once(conn).unwrap();
-        compact::compact(conn, Path::new(""), u64::MAX).unwrap()
+        rebuild(conn, u64::MAX, LONG)
     }
+
+    fn rebuild(conn: &Connection, size_limit: u64, time_limit: Duration) -> Compacted {
+        compact::compact(conn, Path::new(""), size_limit, time_limit, &mut |_| {}).unwrap()
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
 
     fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
         haystack
@@ -15117,6 +15123,10 @@ mod tests {
         database
     }
 
+    fn library_tries(database: &Database) -> Option<String> {
+        setting_text(database, "library_rebuild_tries")
+    }
+
     fn is_compacted(database: &Database) -> bool {
         setting_text(database, SESSION_TEXTS_COMPACTED_SETTING_KEY).is_some()
     }
@@ -15134,11 +15144,9 @@ mod tests {
         assert!(is_compacted(&database));
         assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
         assert_eq!(session_texts(&database), texts);
+        assert_eq!(library_tries(&database), None);
         let conn = database.lock().unwrap();
-        assert_eq!(
-            compact::compact_at_open(&conn, &path).unwrap(),
-            Compacted::NotNeeded
-        );
+        assert_eq!(rebuild(&conn, u64::MAX, LONG), Compacted::NotNeeded);
     }
 
     /// The start goes on, no row is lost, and the next one tries again.
@@ -15199,125 +15207,167 @@ mod tests {
     }
 
     #[test]
-    fn a_large_library_waits_for_a_quiet_moment() {
+    fn a_library_above_the_size_limit_is_left_alone_and_counts_no_try() {
         let directory = TestTempDir::new("library-large");
         let path = directory.join("videorc.sqlite3");
         let database = tidied_with_an_older_text_left(&path);
-        let at_open = compact::compact(&database.lock().unwrap(), &path, 4096).unwrap();
-        assert_eq!(at_open, Compacted::TooLarge);
+        let done = rebuild(&database.lock().unwrap(), 4096, LONG);
+        assert_eq!(done, Compacted::TooLarge);
         assert!(!is_compacted(&database));
-
-        let later = database.compact_giving_way(|| false).unwrap();
-        assert_eq!(later, Compacted::Done);
-        assert!(is_compacted(&database));
-        assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
-    }
-
-    /// Holds a `VACUUM` at its first step, so somebody can ask meanwhile.
-    fn hold_a_vacuum(event: TraceEvent<'_>) {
-        if let TraceEvent::Stmt(statement, _) = event
-            && statement.sql() == "VACUUM"
-        {
-            std::thread::sleep(Duration::from_millis(300));
-        }
+        assert_eq!(library_tries(&database), None);
+        // A later version may allow more.
+        let done = rebuild(&database.lock().unwrap(), u64::MAX, LONG);
+        assert_eq!(done, Compacted::Done);
     }
 
     #[test]
-    fn a_compaction_gives_way_to_whoever_needs_the_library() {
-        let directory = TestTempDir::new("library-gives-way");
+    fn a_compaction_that_takes_too_long_stops_and_the_next_start_finishes_it() {
+        let directory = TestTempDir::new("library-stopped");
         let path = directory.join("videorc.sqlite3");
         let database = tidied_with_an_older_text_left(&path);
         let texts = session_texts(&database);
-        database
-            .lock()
-            .unwrap()
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(hold_a_vacuum))
+        {
+            let mut conn = database.lock().unwrap();
+            // Holds the VACUUM at its first step, past the limit.
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(statement, _) = event
+                        && statement.sql() == "VACUUM"
+                    {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }),
+            )
             .unwrap();
-
-        // A recording is about to start.
-        assert_eq!(
-            database.compact_giving_way(|| true).unwrap(),
-            Compacted::GaveWay
-        );
-        // Somebody waits for the connection.
-        std::thread::scope(|scope| {
-            let compaction = scope.spawn(|| database.compact_giving_way(|| false).unwrap());
-            while database.is_free() {
-                std::thread::yield_now();
-            }
-            drop(database.lock().unwrap());
-            assert_eq!(compaction.join().unwrap(), Compacted::GaveWay);
-        });
+            let done = rebuild(&conn, u64::MAX, Duration::from_millis(1));
+            assert_eq!(done, Compacted::Stopped);
+        }
         assert!(!is_compacted(&database));
         assert_eq!(session_texts(&database), texts);
+        let log = std::fs::metadata(directory.join("videorc.sqlite3-wal")).unwrap();
+        assert!(log.len() < 64 * 1024, "nothing large is left in the log");
 
-        assert_eq!(
-            database.compact_giving_way(|| false).unwrap(),
-            Compacted::Done
-        );
+        database.migrate().unwrap();
+        assert!(is_compacted(&database));
         assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
         assert_eq!(session_texts(&database), texts);
     }
 
-    /// A library of several hundred MB: the start that leaves it alone, the
-    /// whole rebuild, and how long somebody who needs the library waits for
-    /// it at any moment of one. Prints the figures.
+    /// Counted before it begins, so a start that is cut off in the middle
+    /// counts too.
+    #[test]
+    fn three_starts_try_a_compaction_and_no_more() {
+        let directory = TestTempDir::new("library-tries");
+        let path = directory.join("videorc.sqlite3");
+        let database = tidied_with_an_older_text_left(&path);
+        let (sender, seen) = std::sync::mpsc::channel();
+        {
+            let mut conn = database.lock().unwrap();
+            let path = path.clone();
+            // What is in the file when the VACUUM begins.
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(statement, _) = event
+                        && statement.sql() == "VACUUM"
+                    {
+                        let tries: Option<u32> = setting_json(
+                            &Connection::open(&path).unwrap(),
+                            "library_rebuild_tries",
+                        )
+                        .unwrap();
+                        sender.send(tries).unwrap();
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }),
+            )
+            .unwrap();
+            for _ in 0..3 {
+                let done = rebuild(&conn, u64::MAX, Duration::from_millis(1));
+                assert_eq!(done, Compacted::Stopped);
+            }
+            assert_eq!(rebuild(&conn, u64::MAX, LONG), Compacted::GivenUp);
+        }
+        database.migrate().unwrap();
+        assert_eq!(
+            seen.try_iter().collect::<Vec<_>>(),
+            [Some(1), Some(2), Some(3)]
+        );
+        assert!(!is_compacted(&database));
+    }
+
+    /// Only the test file leaves the cache, not the machine's.
+    #[cfg(target_os = "linux")]
+    fn forget_cached(path: &Path) {
+        use std::os::fd::AsRawFd;
+        let file = File::open(path).unwrap();
+        file.sync_all().unwrap();
+        // SAFETY: the descriptor is open for the whole call.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn forget_cached(_: &Path) {}
+
+    /// The start with a library of about 128 MB and one near the size limit,
+    /// and how far a stopped rebuild can run past its limit. Prints the
+    /// figures.
     #[test]
     #[ignore = "timing probe; run with --ignored --nocapture"]
     fn large_library_compaction_probe() {
-        let directory = TestTempDir::new("library-large-cost");
-        let path = directory.join("videorc.sqlite3");
-        let database = tidied_with_an_older_text_left(&path);
-        database
-            .lock()
-            .unwrap()
-            .execute_batch(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1700000)
-                 INSERT INTO session_logs (id, session_id, level, code, message, created_at)
-                 SELECT printf('%036d', i), 'session-1', '\"info\"', 'ffmpeg',
-                        printf('frame=%d fps= 60 q=23.0 size= 10240KiB time=00:00:20.00 speed=1x', i),
-                        printf('2026-11-02T09:00:%08d', i)
-                 FROM n;",
-            )
-            .unwrap();
-        let started = std::time::Instant::now();
-        database.migrate().unwrap();
-        eprintln!("the start: {} ms", started.elapsed().as_millis());
-        assert!(!is_compacted(&database));
-
-        let compacted = std::sync::atomic::AtomicUsize::new(0);
-        let mut whole = Duration::from_secs(8);
-        let mut longest = Duration::ZERO;
-        for step in 1..=20_u32 {
-            let started = std::time::Instant::now();
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    if database.compact_giving_way(|| false).unwrap() == Compacted::Done {
-                        compacted.fetch_add(1, Ordering::Relaxed);
-                    }
-                });
-                if step == 1 {
-                    return;
-                }
-                std::thread::sleep(whole * (step - 1) / 20);
-                let asked = std::time::Instant::now();
-                drop(database.lock().unwrap());
-                longest = longest.max(asked.elapsed());
-            });
-            if step == 1 {
-                whole = started.elapsed();
-            }
+        for rows in [480_000, 1_750_000] {
+            let directory = TestTempDir::new("library-large-cost");
+            let path = directory.join("videorc.sqlite3");
+            let database = tidied_with_an_older_text_left(&path);
             database
-                .delete_setting(SESSION_TEXTS_COMPACTED_SETTING_KEY)
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
+                     INSERT INTO session_logs (id, session_id, level, code, message, created_at)
+                     SELECT printf('%036d', i), 'session-1', '\"info\"', 'ffmpeg',
+                            printf('frame=%d fps= 60 q=23.0 size= 10240KiB time=00:00:20.00 speed=1x', i),
+                            printf('2026-11-02T09:00:%08d', i)
+                     FROM n;
+                     PRAGMA wal_checkpoint(TRUNCATE);"
+                ))
                 .unwrap();
+            let size = std::fs::metadata(&path).unwrap().len() / (1024 * 1024);
+            let again = || {
+                for key in [SESSION_TEXTS_COMPACTED_SETTING_KEY, "library_rebuild_tries"] {
+                    database.delete_setting(key).unwrap();
+                }
+            };
+            let mut whole = Duration::ZERO;
+            for cache in ["cold", "warm"] {
+                if cache == "cold" {
+                    forget_cached(&path);
+                }
+                let started = std::time::Instant::now();
+                database.migrate().unwrap();
+                whole = started.elapsed();
+                let done = is_compacted(&database);
+                eprintln!(
+                    "{size} MB, {cache}: the start {} ms, rebuilt: {done}",
+                    whole.as_millis()
+                );
+                again();
+            }
+            let (mut stopped, mut past) = (0, Duration::ZERO);
+            for step in 0..10 {
+                let limit = whole * step / 10;
+                let started = std::time::Instant::now();
+                let done = rebuild(&database.lock().unwrap(), u64::MAX, limit);
+                stopped += u32::from(done == Compacted::Stopped);
+                past = past.max(started.elapsed().saturating_sub(limit));
+                again();
+            }
+            eprintln!(
+                "{size} MB: at most {} ms past the limit, {stopped} of 10 stopped",
+                past.as_millis()
+            );
         }
-        eprintln!(
-            "{} MB: the whole rebuild {} ms; who needs the library waits at most {} ms ({} of 20 ran to the end)",
-            std::fs::metadata(&path).unwrap().len() / (1024 * 1024),
-            whole.as_millis(),
-            longest.as_millis(),
-            compacted.load(Ordering::Relaxed)
-        );
     }
 
     /// What the one open costs with many saved texts, one in ten of them with

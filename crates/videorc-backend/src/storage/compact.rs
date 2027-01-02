@@ -6,28 +6,30 @@
 //! the file again from the rows alone, and a checkpoint puts it in place and
 //! empties the log beside it.
 //!
-//! A library of ordinary size is rebuilt while it opens. A larger one waits
-//! for a quiet moment ([`spawn`]), and there it stops for whoever needs the
-//! library. Nothing is lost when it stops or fails: SQLite keeps the old file
-//! until the new one is complete, the notes stay unwritten, and it runs again.
+//! Only while the library opens, when nobody else waits for it, and only for
+//! so long, so large and so often. Nothing is lost when it stops or fails:
+//! SQLite keeps the old file until the new one is complete, and the notes
+//! stay unwritten.
 
 use std::sync::mpsc;
 
 use super::*;
-use crate::state::AppState;
 
-/// The largest file rebuilt while the library opens: under a second on a
-/// usual disk, and far from the limit of a start on a slow one.
-const AT_OPEN_LIMIT: u64 = 128 * 1024 * 1024;
+/// How long a `VACUUM` may take before it is stopped. Its last part, where
+/// SQLite copies the finished file into the log, can't be.
+const TIME_LIMIT: Duration = Duration::from_secs(5);
+
+/// The largest file tried. The parts that can't be stopped write it twice.
+const SIZE_LIMIT: u64 = 512 * 1024 * 1024;
+
+/// How many starts try it.
+const TRIES: u32 = 3;
+
+/// The tries so far, each counted before it begins. Gone once one worked.
+const TRIES_SETTING_KEY: &str = "library_rebuild_tries";
 
 /// Free space that must be left over.
 const SPARE_SPACE: u64 = 16 * 1024 * 1024;
-
-/// How long after the start, and after giving way, the next try comes.
-const QUIET: Duration = Duration::from_secs(60);
-
-/// How often a running rebuild looks whether somebody needs the library.
-const LOOK: Duration = Duration::from_millis(10);
 
 /// Each clean-up's own note, and the note that the file was rebuilt after it.
 const NOTES: [(&str, &str); 2] = [
@@ -46,13 +48,109 @@ pub(super) enum Compacted {
     /// Every clean-up that ran has its rebuild.
     NotNeeded,
     Done,
-    /// Too large for the start.
     TooLarge,
     NoSpace,
-    /// Somebody needed the library.
-    GaveWay,
+    /// The time was up.
+    Stopped,
     /// Another reader still uses the log, whose old frames may hold old texts.
     LogBusy,
+    /// Every try is used up.
+    GivenUp,
+}
+
+/// Never keeps the library from opening. One line says what happened.
+/// `step_ended` runs right before a rebuild and right after it.
+pub(super) fn compact_at_open(
+    conn: &Connection,
+    path: &Path,
+    step_ended: &mut dyn FnMut(&'static str),
+) {
+    let started = std::time::Instant::now();
+    let done = compact(conn, path, SIZE_LIMIT, TIME_LIMIT, step_ended);
+    let ms = started.elapsed().as_millis();
+    match done {
+        Ok(Compacted::NotNeeded) => {}
+        Ok(Compacted::Done) => tracing::info!("The library file was rebuilt in {ms} ms"),
+        Ok(Compacted::TooLarge) => tracing::info!("The library file is too large to be rebuilt"),
+        Ok(Compacted::NoSpace) => {
+            tracing::info!("Too little free space to rebuild the library file")
+        }
+        Ok(Compacted::Stopped) => {
+            tracing::info!(
+                "Rebuilding the library file took too long and was stopped after {ms} ms"
+            )
+        }
+        Ok(Compacted::LogBusy) => tracing::info!(
+            "The library file was rebuilt in {ms} ms, but its log is in use and keeps its content"
+        ),
+        Ok(Compacted::GivenUp) => {
+            tracing::info!("Rebuilding the library file is not tried any more")
+        }
+        Err(error) => {
+            tracing::warn!("The library file was not rebuilt after {ms} ms: {error:#}")
+        }
+    }
+}
+
+pub(super) fn compact(
+    conn: &Connection,
+    path: &Path,
+    size_limit: u64,
+    time_limit: Duration,
+    step_ended: &mut dyn FnMut(&'static str),
+) -> Result<Compacted> {
+    let owed = owed(conn)?;
+    if owed.is_empty() {
+        return Ok(Compacted::NotNeeded);
+    }
+    let pages: u64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    let page: u64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    let size = pages.saturating_mul(page);
+    if size > size_limit {
+        return Ok(Compacted::TooLarge);
+    }
+    let space = crate::noise_cleanup::available_space;
+    if !has_room(
+        size,
+        path.parent().and_then(space),
+        space(&sqlite_temporary_folder()),
+    ) {
+        return Ok(Compacted::NoSpace);
+    }
+    let tries: u32 = setting_json(conn, TRIES_SETTING_KEY)?.unwrap_or(0);
+    if tries >= TRIES {
+        return Ok(Compacted::GivenUp);
+    }
+    write_setting(conn, TRIES_SETTING_KEY, &(tries + 1).to_string())?;
+
+    step_ended("library rows");
+    let rebuilt = vacuum(conn, time_limit);
+    // Also after one that stopped: whatever it left in the log would
+    // otherwise be copied inside somebody's next small write. A reader in the
+    // way is reported in the first column, not as an error.
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    step_ended("library file");
+    match rebuilt {
+        Err(error)
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+        {
+            return Ok(Compacted::Stopped);
+        }
+        rebuilt => rebuilt?,
+    }
+    if busy != 0 {
+        return Ok(Compacted::LogBusy);
+    }
+    let notes = conn.unchecked_transaction()?;
+    for note in owed {
+        write_setting(&notes, note, "1")?;
+    }
+    notes.execute(
+        "DELETE FROM app_settings WHERE key = ?1",
+        params![TRIES_SETTING_KEY],
+    )?;
+    notes.commit()?;
+    Ok(Compacted::Done)
 }
 
 /// The notes a rebuild would write. A clean-up that has not finished is not
@@ -67,67 +165,29 @@ fn owed(conn: &Connection) -> Result<Vec<&'static str>> {
     Ok(owed)
 }
 
-pub(super) fn compact_at_open(conn: &Connection, path: &Path) -> Result<Compacted> {
-    compact(conn, path, AT_OPEN_LIMIT)
+fn write_setting(conn: &Connection, key: &str, value_json: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value_json = ?2, updated_at = ?3",
+        params![key, value_json, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
 }
 
-pub(super) fn compact(conn: &Connection, path: &Path, limit: u64) -> Result<Compacted> {
-    let owed = owed(conn)?;
-    if owed.is_empty() {
-        return Ok(Compacted::NotNeeded);
-    }
-    let pages: u64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
-    let page: u64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
-    let size = pages.saturating_mul(page);
-    if size > limit {
-        return Ok(Compacted::TooLarge);
-    }
-    let space = crate::noise_cleanup::available_space;
-    if !has_room(
-        size,
-        path.parent().and_then(space),
-        space(&sqlite_temporary_folder()),
-    ) {
-        return Ok(Compacted::NoSpace);
-    }
-    let started = std::time::Instant::now();
-    match rebuild(conn, &owed) {
-        Ok(true) => {
-            tracing::info!(
-                "Rebuilt the library file ({} MB) in {} ms",
-                size / (1024 * 1024),
-                started.elapsed().as_millis()
-            );
-            Ok(Compacted::Done)
-        }
-        Ok(false) => Ok(Compacted::LogBusy),
-        Err(error)
-            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
-        {
-            Ok(Compacted::GaveWay)
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// `false` when the log could not be emptied. `wal_checkpoint` reports a
-/// reader in its way in its first column, not as an error.
-fn rebuild(conn: &Connection, owed: &[&str]) -> rusqlite::Result<bool> {
-    conn.execute_batch("VACUUM")?;
-    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-    if busy != 0 {
-        return Ok(false);
-    }
-    let notes = conn.unchecked_transaction()?;
-    for key in owed {
-        notes.execute(
-            "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?1, '1', ?2)
-             ON CONFLICT(key) DO NOTHING",
-            params![key, Utc::now().to_rfc3339()],
-        )?;
-    }
-    notes.commit()?;
-    Ok(true)
+fn vacuum(conn: &Connection, time_limit: Duration) -> rusqlite::Result<()> {
+    let interrupt = conn.get_interrupt_handle();
+    std::thread::scope(|scope| {
+        // Dropped when the VACUUM is over, after a panic too.
+        let (_running, over) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            let mut wait = time_limit;
+            while over.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
+                interrupt.interrupt();
+                wait = Duration::from_millis(10);
+            }
+        });
+        conn.execute_batch("VACUUM")
+    })
 }
 
 /// The new file is written twice before it replaces the old one: to SQLite's
@@ -154,73 +214,6 @@ fn sqlite_temporary_folder() -> PathBuf {
     {
         std::env::temp_dir()
     }
-}
-
-impl Database {
-    /// Rebuilds a file of any size, and stops when `wanted` says so or
-    /// anybody else asks for the connection.
-    pub(super) fn compact_giving_way(&self, wanted: impl Fn() -> bool + Sync) -> Result<Compacted> {
-        let conn = self.lock()?;
-        let interrupt = conn.get_interrupt_handle();
-        let wanted = &wanted;
-        std::thread::scope(|scope| {
-            // Dropped when the rebuild is over, after a panic too.
-            let (_running, over) = mpsc::channel::<()>();
-            scope.spawn(move || {
-                while over.recv_timeout(LOOK) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    if wanted() || self.busy.users() > 1 {
-                        interrupt.interrupt();
-                    }
-                }
-            });
-            compact(&conn, &self.path, u64::MAX)
-        })
-    }
-}
-
-/// The rebuild the start left: a large library, or a start where it did not
-/// work. Only while nothing records, streams or finishes a recording.
-pub(crate) fn spawn(state: &AppState) {
-    let left = state.database.lock().and_then(|conn| owed(&conn));
-    if left.is_ok_and(|left| left.is_empty()) {
-        return;
-    }
-    let state = state.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(QUIET).await;
-            let permit = state.ffmpeg_work.begin_maintenance_when_idle().await;
-            let cancel = permit.cancel_token();
-            let worker = cancel.worker();
-            let database = state.database.clone();
-            let done = tokio::task::spawn_blocking(move || {
-                let _worker = worker;
-                database.compact_giving_way(|| cancel.is_cancelled())
-            })
-            .await;
-            drop(permit);
-            match done {
-                Ok(Ok(Compacted::GaveWay | Compacted::LogBusy)) => {}
-                Ok(Ok(Compacted::NoSpace)) => {
-                    tracing::warn!(
-                        "Too little free space to rebuild the library file; the next launch tries again"
-                    );
-                    return;
-                }
-                Ok(Ok(_)) => return,
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        "The library file was not rebuilt; the next launch tries again: {error:#}"
-                    );
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!("The library file's rebuild ended early: {error}");
-                    return;
-                }
-            }
-        }
-    });
 }
 
 #[cfg(test)]

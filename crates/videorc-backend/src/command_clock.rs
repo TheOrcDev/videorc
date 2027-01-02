@@ -95,6 +95,7 @@ impl BusyClock {
         inner.total + running
     }
 
+    #[cfg(test)]
     pub(crate) fn users(&self) -> usize {
         self.lock().users
     }
