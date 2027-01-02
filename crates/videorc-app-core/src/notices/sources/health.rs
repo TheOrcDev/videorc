@@ -39,6 +39,23 @@ pub fn separate_file_shed_title(message: &str) -> String {
         None => "Separate files stopped early".to_string(),
     }
 }
+
+/// W427: splits `separate_files_sound_incomplete_message`'s `"{title}. {detail}"`
+/// into title (no trailing period) and detail.
+pub fn separate_file_sound_incomplete_copy(message: &str) -> (String, String) {
+    for marker in [". Its sound ", ". The last part ", ". Their sound "] {
+        if let Some((title, rest)) = message.split_once(marker) {
+            return (title.to_string(), format!("{}{rest}", &marker[2..]));
+        }
+    }
+    if let Some((title, detail)) = message.split_once(". ") {
+        return (title.to_string(), detail.to_string());
+    }
+    (
+        "A separate file is missing sound".to_string(),
+        message.to_string(),
+    )
+}
 /// `DISK_FULL_WORDS`.
 pub const DISK_FULL_TITLE: &str = "Recording stopped: the recordings folder is full";
 pub const DISK_FULL_DESCRIPTION: &str =
@@ -289,6 +306,25 @@ fn publish_custom(
                     title: separate_file_shed_title(&event.message),
                     detail: Some(event.message.clone()),
                     actions: vec![door(HealthDoor::Health)],
+                    once: true,
+                    ..Input::default()
+                },
+                now,
+            );
+            true
+        }
+        "separate-source-recordings-sound-incomplete" => {
+            let (title, detail) = separate_file_sound_incomplete_copy(&event.message);
+            store.publish(
+                Input {
+                    key: format!(
+                        "separate-files-sound:{}",
+                        event.session_id.as_deref().unwrap_or(CURRENT_SESSION)
+                    ),
+                    kind: "separate-file".into(),
+                    title,
+                    detail: Some(detail),
+                    actions: vec![open_in_library()],
                     once: true,
                     ..Input::default()
                 },
@@ -902,6 +938,69 @@ mod tests {
         }
         assert_eq!(store.snapshot().len(), files.len());
         assert_eq!(separate_file_shed_title(""), "Separate files stopped early");
+    }
+
+    /// W427: a separate-file missing-sound event creates one warning notice
+    /// with "Open in Library" pointing at the take.
+    #[test]
+    fn separate_file_sound_incomplete_shows_one_notice_with_open_in_library() {
+        let mut store = Store::new(0, 0);
+        let mut event = health(
+            "w427",
+            "separate-source-recordings-sound-incomplete",
+            HealthLevel::Warn,
+            "2027-01-02T10:00:00Z",
+        );
+        event.session_id = Some("take-427".into());
+        event.message = "Screen file has no sound. Its sound wasn't ready in time when you stopped. The main recording is complete.".into();
+        assert!(publish_health_event(
+            &mut store,
+            &event,
+            &HealthContext::default(),
+            1_000
+        ));
+        let entries = store.snapshot();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.title, "Screen file has no sound");
+        assert_eq!(
+            entry.detail.as_deref(),
+            Some(
+                "Its sound wasn't ready in time when you stopped. The main recording is complete."
+            )
+        );
+        assert_eq!(entry.actions.len(), 1);
+        assert_eq!(entry.actions[0].id, "open-library");
+        assert_eq!(entry.actions[0].label, "Open in Library");
+
+        let mut transport = Studio::default();
+        let mut pages = Studio::default();
+        assert!(run_action(
+            &entry.key,
+            "open-library",
+            &mut transport,
+            &mut pages
+        ));
+        assert_eq!(
+            pages.calls,
+            vec![format!(
+                "{:?}",
+                Door::Library {
+                    session_id: Some("take-427".into())
+                }
+            )]
+        );
+
+        // Camera name containing a period splits cleanly before the detail.
+        assert_eq!(
+            separate_file_sound_incomplete_copy(
+                "Dr. Cam file is missing sound at the end. The last part of its sound wasn't ready in time when you stopped."
+            ),
+            (
+                "Dr. Cam file is missing sound at the end".to_string(),
+                "The last part of its sound wasn't ready in time when you stopped.".to_string(),
+            )
+        );
     }
 
     /// The words are Electron's.

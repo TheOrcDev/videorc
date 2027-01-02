@@ -600,6 +600,8 @@ pub struct SessionState {
     armed_at: Option<Instant>,
     /// B-16: Force stop is explained while the stop drags on.
     stop_overrun: bool,
+    /// W427: the backend's message for the overrun, cleared with `stop_overrun`.
+    stop_overrun_message: Option<String>,
     stop_confirmation: Option<StopConfirmation>,
     start_failure: Option<SessionStartFailure>,
     runtime_notice: Option<RecordingFailedNotice>,
@@ -683,6 +685,7 @@ impl SessionState {
             active_intent: None,
             armed_at: None,
             stop_overrun: false,
+            stop_overrun_message: None,
             stop_confirmation: None,
             start_failure: None,
             runtime_notice: None,
@@ -738,6 +741,10 @@ impl SessionState {
 
     pub fn stop_overrun(&self) -> bool {
         self.stop_overrun
+    }
+
+    pub fn stop_overrun_message(&self) -> Option<&str> {
+        self.stop_overrun_message.as_deref()
     }
 
     pub fn stop_confirmation(&self) -> Option<&StopConfirmation> {
@@ -1037,6 +1044,7 @@ impl SessionState {
         }
         if !matches!(status.state, RecordingState::Stopping) {
             self.stop_overrun = false;
+            self.stop_overrun_message = None;
         }
         // A question about a session that is over has no answer left.
         if let Some(confirmation) = &self.stop_confirmation
@@ -1447,6 +1455,13 @@ impl SessionState {
     /// `health.event` `recording-stop-finalize-overrun` (B-16).
     pub fn note_stop_overrun(&mut self) {
         self.stop_overrun = true;
+    }
+
+    /// W427: records the overrun along with the engine's description of what
+    /// is still stopping.
+    pub fn note_stop_overrun_message(&mut self, message: String) {
+        self.stop_overrun = true;
+        self.stop_overrun_message = Some(message);
     }
 
     /// What the Studio last saw before a reconnect

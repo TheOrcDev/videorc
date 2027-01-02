@@ -67,6 +67,95 @@ pub const HEALTH_SHED: &str = "separate-source-recordings-shed";
 /// Plan 279 M7: the computer runs no further encoder, so a further camera has
 /// no file of its own in this take.
 pub const HEALTH_ENCODER_LIMIT: &str = "separate-source-recordings-encoder-limit";
+/// W427: one or more separate files finished after Stop without real sound
+/// they owed (forced tap drain past deadline). One event per take.
+pub const HEALTH_SOUND_INCOMPLETE: &str = "separate-source-recordings-sound-incomplete";
+/// 0.5 s in 48 kHz frames, matching [`UNSEEN_SHORTFALL`].
+const UNSEEN_SHORTFALL_FRAMES: u64 = 24_000;
+
+/// One separate file whose real sound did not arrive in time at Stop (W427).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeparateFileSoundReport {
+    pub file_name: String,
+    pub shortfall: crate::source_audio_tap::SoundShortfall,
+}
+
+/// What [`SourceIsoRuntime::finish`] returns once every role supervisor ends.
+#[derive(Debug, Default)]
+pub struct SourceIsoFinishReport {
+    pub roles: Vec<FinishedSourceIsoRole>,
+    pub sound_shortfalls: Vec<SeparateFileSoundReport>,
+}
+
+fn join_file_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    }
+}
+
+/// W427: one plain-English notice per take when one or more separate files
+/// could not get their remaining real sound in time at Stop. Format is
+/// `"{title}. {detail}"` so Health shows one readable sentence block and the
+/// app splits title and detail cleanly.
+pub fn separate_files_sound_incomplete_message(
+    reports: &[SeparateFileSoundReport],
+    main_recording_complete: bool,
+) -> Option<String> {
+    use crate::source_audio_tap::SoundShortfall;
+    if reports.is_empty() {
+        return None;
+    }
+    let complete = if main_recording_complete {
+        " The main recording is complete."
+    } else {
+        ""
+    };
+    let (title, body) = match reports {
+        [only] => match only.shortfall {
+            SoundShortfall::NoSound => (
+                format!("{} file has no sound", only.file_name),
+                "Its sound wasn't ready in time when you stopped.",
+            ),
+            SoundShortfall::MissingEnd => (
+                format!("{} file is missing sound at the end", only.file_name),
+                "The last part of its sound wasn't ready in time when you stopped.",
+            ),
+        },
+        many => {
+            let names: Vec<&str> = many
+                .iter()
+                .map(|report| report.file_name.as_str())
+                .collect();
+            let joined = join_file_names(&names);
+            let all_no_sound = many
+                .iter()
+                .all(|report| report.shortfall == SoundShortfall::NoSound);
+            let all_missing_end = many
+                .iter()
+                .all(|report| report.shortfall == SoundShortfall::MissingEnd);
+            if all_no_sound {
+                (
+                    format!("{joined} files have no sound"),
+                    "Their sound wasn't ready in time when you stopped.",
+                )
+            } else if all_missing_end {
+                (
+                    format!("{joined} files are missing sound at the end"),
+                    "The last part of their sound wasn't ready in time when you stopped.",
+                )
+            } else {
+                (
+                    format!("{joined} files are missing sound"),
+                    "Their sound wasn't ready in time when you stopped.",
+                )
+            }
+        }
+    };
+    Some(format!("{title}. {body}{complete}"))
+}
 
 /// The notice's words, shown as they are by both apps (owner-approved, W135):
 /// the file named with its own real end, and the main recording mentioned only
@@ -929,7 +1018,11 @@ pub struct SourceIsoRuntime {
     keep_original_media: bool,
     stop: Arc<std::sync::atomic::AtomicBool>,
     stop_at: Arc<std::sync::OnceLock<Instant>>,
-    supervisors: Vec<(SourceIsoFile, String, tokio::task::JoinHandle<()>)>,
+    supervisors: Vec<(
+        SourceIsoFile,
+        String,
+        tokio::task::JoinHandle<Option<SeparateFileSoundReport>>,
+    )>,
     /// Files that could not start, with their subject and why: the take goes without them.
     #[cfg(target_os = "linux")]
     left_out: Vec<(SourceIsoFile, String, String)>,
@@ -959,6 +1052,9 @@ pub struct FinishedSourceIsoRole {
     /// The supervisor already emitted `HEALTH_ROLE_FAILED` for `outcome`'s
     /// reason while the take ran: one event per role per take.
     pub failure_reported: bool,
+    /// W427: real unmuted sound missing because the tap had to be forced
+    /// closed at Stop.
+    pub sound_shortfall: Option<SeparateFileSoundReport>,
 }
 
 /// Inputs shared by ISO construction and the Combined startup barrier.
@@ -1528,35 +1624,43 @@ impl SourceIsoRuntime {
     /// bridges (video EOF), close the PCM taps (audio EOF; the bus has
     /// already stopped writing), wait (bounded) for each muxer to flush, and
     /// report per-role outcomes for the Library rows.
-    pub async fn finish(mut self, state: &AppState) -> Vec<FinishedSourceIsoRole> {
+    pub async fn finish(mut self, state: &AppState) -> SourceIsoFinishReport {
         self.request_stop();
+        let mut sound_shortfalls = Vec::new();
         for (file, subject, task) in self.supervisors.drain(..) {
-            if let Err(error) = task.await {
-                let message = format!("{subject} recording supervisor failed: {error}");
-                let id = file.session_id(&self.session_id);
-                if let Ok(finalization) = crate::storage::SessionFinalization::new(
-                    &id,
-                    "failed",
-                    Some(chrono::Utc::now().to_rfc3339()),
-                    None,
-                    None,
-                    &crate::diagnostics::idle_diagnostics(),
-                ) {
-                    let finalization =
-                        finalization.with_finalization_state("failed", Some(message.clone()));
-                    let _ = crate::recording::persist_finalization_or_recovery(
-                        state,
-                        &finalization,
-                        &mut None,
-                    );
+            match task.await {
+                Ok(Some(report)) => sound_shortfalls.push(report),
+                Ok(None) => {}
+                Err(error) => {
+                    let message = format!("{subject} recording supervisor failed: {error}");
+                    let id = file.session_id(&self.session_id);
+                    if let Ok(finalization) = crate::storage::SessionFinalization::new(
+                        &id,
+                        "failed",
+                        Some(chrono::Utc::now().to_rfc3339()),
+                        None,
+                        None,
+                        &crate::diagnostics::idle_diagnostics(),
+                    ) {
+                        let finalization =
+                            finalization.with_finalization_state("failed", Some(message.clone()));
+                        let _ = crate::recording::persist_finalization_or_recovery(
+                            state,
+                            &finalization,
+                            &mut None,
+                        );
+                    }
+                    state.emit_log("error", message);
                 }
-                state.emit_log("error", message);
             }
         }
         self.cleanup_fifos();
         crate::live_layout::reconcile_source_iso_capture_demand(state).await;
         // Role supervisors persist and register exports before completing.
-        Vec::new()
+        SourceIsoFinishReport {
+            roles: Vec::new(),
+            sound_shortfalls,
+        }
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -1600,8 +1704,11 @@ impl SourceIsoRuntime {
                     let ended_at = chrono::Utc::now().to_rfc3339();
                     crate::live_layout::reconcile_source_iso_capture_demand(&state).await;
                     // Its encoder never opened: no file, and its row is gone.
-                    let Some(role) = role else {
-                        return;
+                    let role = role?;
+                    let sound_shortfall = if role.outcome.is_ok() {
+                        role.sound_shortfall.clone()
+                    } else {
+                        None
                     };
                     #[cfg(test)]
                     test_trace_teardown(&session_id, role.file, "capture-reconciled");
@@ -1618,6 +1725,7 @@ impl SourceIsoRuntime {
                     );
                     #[cfg(test)]
                     test_trace_teardown(&session_id, traced_role, "role-committed");
+                    sound_shortfall
                 }),
             ));
         }
@@ -2259,6 +2367,20 @@ async fn supervise_role(
     {
         failure.get_or_insert(error);
     }
+    let sound_shortfall = if failure.is_none()
+        && !main_ended_alone
+        && let (Some(tap), Some(elapsed)) = (role_audio_tap(&taps, file), file_elapsed)
+    {
+        let end = source_iso_audio_boundary_frames(file.role, elapsed, track_shift_ms)
+            .min(source_iso_file_sound_frames(elapsed, track_shift_ms));
+        tap.forced_sound_shortfall(end, UNSEEN_SHORTFALL_FRAMES)
+            .map(|shortfall| SeparateFileSoundReport {
+                file_name: writer.name.clone(),
+                shortfall,
+            })
+    } else {
+        None
+    };
     #[cfg(test)]
     test_trace_teardown(session_id, file, "after-audio-close");
     let mut muxer_exit_code = None;
@@ -2411,6 +2533,7 @@ async fn supervise_role(
         expect_audio: role_audio_tap(&taps, file).is_some(),
         muxer_exit_code,
         failure_reported,
+        sound_shortfall,
     })
 }
 
@@ -4362,6 +4485,99 @@ echo "videorc-iso-in=0" >&2"#;
         assert!(
             format!("{error:#}").contains("encoded VideoToolbox or Media Foundation"),
             "{error:#}"
+        );
+    }
+
+    /// W427: plain-English post-take notice for one or several separate files
+    /// missing sound, adding the main recording sentence only when confirmed.
+    #[test]
+    fn separate_files_sound_incomplete_message_matches_approved_copy() {
+        use crate::source_audio_tap::SoundShortfall;
+
+        assert_eq!(separate_files_sound_incomplete_message(&[], true), None);
+
+        let no_sound = [SeparateFileSoundReport {
+            file_name: "Screen".into(),
+            shortfall: SoundShortfall::NoSound,
+        }];
+        assert_eq!(
+            separate_files_sound_incomplete_message(&no_sound, true).as_deref(),
+            Some(
+                "Screen file has no sound. Its sound wasn't ready in time when you stopped. The main recording is complete."
+            )
+        );
+        assert_eq!(
+            separate_files_sound_incomplete_message(&no_sound, false).as_deref(),
+            Some("Screen file has no sound. Its sound wasn't ready in time when you stopped.")
+        );
+
+        let missing_end = [SeparateFileSoundReport {
+            file_name: "Camera".into(),
+            shortfall: SoundShortfall::MissingEnd,
+        }];
+        assert_eq!(
+            separate_files_sound_incomplete_message(&missing_end, true).as_deref(),
+            Some(
+                "Camera file is missing sound at the end. The last part of its sound wasn't ready in time when you stopped. The main recording is complete."
+            )
+        );
+        assert_eq!(
+            separate_files_sound_incomplete_message(&missing_end, false).as_deref(),
+            Some(
+                "Camera file is missing sound at the end. The last part of its sound wasn't ready in time when you stopped."
+            )
+        );
+
+        // Multiple affected files collapse into one notice.
+        let both_no_sound = [
+            SeparateFileSoundReport {
+                file_name: "Screen".into(),
+                shortfall: SoundShortfall::NoSound,
+            },
+            SeparateFileSoundReport {
+                file_name: "Camera".into(),
+                shortfall: SoundShortfall::NoSound,
+            },
+        ];
+        assert_eq!(
+            separate_files_sound_incomplete_message(&both_no_sound, true).as_deref(),
+            Some(
+                "Screen and Camera files have no sound. Their sound wasn't ready in time when you stopped. The main recording is complete."
+            )
+        );
+
+        let both_missing_end = [
+            SeparateFileSoundReport {
+                file_name: "Screen".into(),
+                shortfall: SoundShortfall::MissingEnd,
+            },
+            SeparateFileSoundReport {
+                file_name: "Desk".into(),
+                shortfall: SoundShortfall::MissingEnd,
+            },
+        ];
+        assert_eq!(
+            separate_files_sound_incomplete_message(&both_missing_end, false).as_deref(),
+            Some(
+                "Screen and Desk files are missing sound at the end. The last part of their sound wasn't ready in time when you stopped."
+            )
+        );
+
+        let mixed = [
+            SeparateFileSoundReport {
+                file_name: "Screen".into(),
+                shortfall: SoundShortfall::NoSound,
+            },
+            SeparateFileSoundReport {
+                file_name: "Camera".into(),
+                shortfall: SoundShortfall::MissingEnd,
+            },
+        ];
+        assert_eq!(
+            separate_files_sound_incomplete_message(&mixed, true).as_deref(),
+            Some(
+                "Screen and Camera files are missing sound. Their sound wasn't ready in time when you stopped. The main recording is complete."
+            )
         );
     }
 }

@@ -46,10 +46,54 @@ pub const ALSO_RECORDS_LABEL: &str = "· Rec";
 pub const STARTING_LABEL: &str = "Starting…";
 
 /// `STOP_FINALIZE_OVERRUN_ALERT`: the warning under Force stop once a stop
-/// overran its finalize window (B-16).
+/// overran its finalize window (B-16, W427).
 pub mod stop_overrun_copy {
     pub const TITLE: &str = "Stopping is taking longer than expected";
-    pub const DESCRIPTION: &str = "A destination isn't responding, so Videorc is finishing the stop in the background. Force stop ends it now; the last seconds may be lost.";
+    pub const STREAM_ONLY: &str = "Videorc is still closing the stream. Force stop ends it now.";
+    pub const RECORDING_AND_STREAM: &str = "Videorc is still finishing your recording and stream. Force stop ends it now; the end of your recording may be lost, and a very short one may not open.";
+    pub const RECORDING_ONLY: &str = "Videorc is still finishing your recording. Force stop ends it now; the end of your recording may be lost, and a very short one may not open.";
+    pub const CLEANING_UP: &str = "Videorc is still cleaning up. Force stop ends it now.";
+
+    /// Known plain-English overrun messages the engine emits, or a truthful
+    /// fallback from the session's activity when an older or mocked event
+    /// arrives (so raw internal text never reaches the Studio).
+    pub fn description_for(
+        backend_message: Option<&str>,
+        activity: crate::studio::session::SessionActivity,
+        has_output_path: bool,
+        has_stream: bool,
+    ) -> &'static str {
+        match backend_message.map(str::trim) {
+            Some(STREAM_ONLY) => STREAM_ONLY,
+            Some(RECORDING_AND_STREAM) => RECORDING_AND_STREAM,
+            Some(RECORDING_ONLY) => RECORDING_ONLY,
+            Some(CLEANING_UP) => CLEANING_UP,
+            _ => match activity {
+                crate::studio::session::SessionActivity::LiveStream => {
+                    if has_stream {
+                        STREAM_ONLY
+                    } else {
+                        CLEANING_UP
+                    }
+                }
+                crate::studio::session::SessionActivity::RecordAndStream => {
+                    match (has_output_path, has_stream) {
+                        (true, true) => RECORDING_AND_STREAM,
+                        (true, false) => RECORDING_ONLY,
+                        (false, true) => STREAM_ONLY,
+                        (false, false) => CLEANING_UP,
+                    }
+                }
+                crate::studio::session::SessionActivity::Recording => {
+                    if has_output_path {
+                        RECORDING_ONLY
+                    } else {
+                        CLEANING_UP
+                    }
+                }
+            },
+        }
+    }
 }
 
 /// The session status's tone (`SessionStatusTone`).
@@ -302,6 +346,9 @@ pub struct TransportView {
     pub blocked_jump: Option<BlockedJump>,
     /// A stop that overran its finalize window: [`stop_overrun_copy`].
     pub stop_overrun: bool,
+    /// W427: the truthful description for the overrun alert when `stop_overrun`
+    /// is true.
+    pub stop_overrun_description: Option<&'static str>,
     /// `startsBusy`: a start on its way (a local one, or Record or Go Live
     /// in the open room) or Go Live's checks.
     pub starts_busy: bool,
@@ -463,6 +510,14 @@ impl TransportView {
                 inspector::blocked_jump(snapshot, gates)
             },
             stop_overrun: active && session.stop_overrun,
+            stop_overrun_description: (active && session.stop_overrun).then(|| {
+                stop_overrun_copy::description_for(
+                    session.stop_overrun_message.as_deref(),
+                    session.activity,
+                    session.status.output_path.is_some(),
+                    session_is_live(&session.status),
+                )
+            }),
             starts_busy,
         }
     }
@@ -906,5 +961,51 @@ mod tests {
         // While Go Live's checks run, its hover says nothing.
         let checking = TransportView::from_snapshot(&ready_snapshot(), &gates, true);
         assert_eq!(checking.go_live_blocked, None);
+    }
+
+    /// W427: the slow-stop alert reflects what is still stopping across all
+    /// four cases and never falls back to blaming a destination or leaking
+    /// internal words.
+    #[test]
+    fn stop_overrun_alert_describes_what_is_still_stopping() {
+        let gates = StartGates::default();
+        for (message, expected) in [
+            (
+                stop_overrun_copy::STREAM_ONLY,
+                stop_overrun_copy::STREAM_ONLY,
+            ),
+            (
+                stop_overrun_copy::RECORDING_AND_STREAM,
+                stop_overrun_copy::RECORDING_AND_STREAM,
+            ),
+            (
+                stop_overrun_copy::RECORDING_ONLY,
+                stop_overrun_copy::RECORDING_ONLY,
+            ),
+            (
+                stop_overrun_copy::CLEANING_UP,
+                stop_overrun_copy::CLEANING_UP,
+            ),
+        ] {
+            let mut snap = snapshot_with(status(RecordingState::Stopping, false));
+            snap.session.stop_overrun = true;
+            snap.session.stop_overrun_message = Some(message.to_string());
+            let view = TransportView::from_snapshot(&snap, &gates, false);
+            assert!(view.stop_overrun);
+            assert_eq!(view.stop_overrun_description, Some(expected));
+        }
+
+        // Unrecognized / legacy backend text falls back truthfully by activity
+        // and never mentions a destination or endpoint.
+        let mut legacy = snapshot_with(status(RecordingState::Stopping, false));
+        legacy.session.status.output_path = Some("/tmp/take.mkv".into());
+        legacy.session.activity = crate::studio::session::SessionActivity::Recording;
+        legacy.session.stop_overrun = true;
+        legacy.session.stop_overrun_message = Some("A stream endpoint is not responding.".into());
+        let view = TransportView::from_snapshot(&legacy, &gates, false);
+        assert_eq!(
+            view.stop_overrun_description,
+            Some(stop_overrun_copy::RECORDING_ONLY)
+        );
     }
 }
