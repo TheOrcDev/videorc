@@ -2495,16 +2495,23 @@ mod tests {
         #[cfg(unix)]
         let script = {
             use std::os::unix::fs::PermissionsExt;
-            let script = dir.join("fake-avf-ffmpeg.sh");
+            let draft = dir.join("fake-avf-ffmpeg.sh");
             std::fs::write(
-                &script,
+                &draft,
                 format!(
                     "#!/bin/sh\ncat \"{}\" >&2\nexit 1\n",
                     devices_file.display()
                 ),
             )
             .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Copied by a child: a process another test starts meanwhile can hold
+            // a file this one wrote open, and then it does not run (ETXTBSY).
+            let script = dir.join("fake-avf-ffmpeg");
+            let copied = std::process::Command::new("cp")
+                .args([&draft, &script])
+                .status();
+            assert!(copied.is_ok_and(|copied| copied.success()));
             script
         };
         #[cfg(windows)]
