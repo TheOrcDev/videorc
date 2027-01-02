@@ -48,8 +48,9 @@ pub(crate) struct ReadbackFrame {
     pub(crate) sequence: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    /// Tight BGRA rows, `width * 4` bytes each.
-    pub(crate) bgra: Vec<u8>,
+    /// Tight BGRA rows, `width * 4` bytes each. Shared with the media thread,
+    /// which fills the buffer again once no frame holds it.
+    pub(crate) bgra: Arc<Vec<u8>>,
     /// Already at the ring's size (halved on the GPU): the writer copies it
     /// as it is instead of halving it again.
     pub(crate) at_ring_size: bool,
@@ -224,7 +225,7 @@ mod tests {
             sequence: 7,
             width,
             height,
-            bgra,
+            bgra: Arc::new(bgra),
             at_ring_size: false,
             scene_revision: Some(3),
             source_live: true,
@@ -287,7 +288,7 @@ mod tests {
         let small = frame(3, 2, |x, y| [x as u8, y as u8, 9, 255]);
         let mut dest = vec![0; 3 * 2 * 4];
         assert!(write_ring_bgra(&small, &mut dest));
-        assert_eq!(dest, small.bgra);
+        assert_eq!(dest, *small.bgra);
 
         // 2x2 boxes average each channel, rounding to nearest.
         let large = frame(1282, 2, |x, y| {
@@ -312,13 +313,13 @@ mod tests {
         assert_eq!(halved.ring_dimensions(), (1282, 2));
         let mut dest = vec![0; 1282 * 2 * 4];
         assert!(write_ring_bgra(&halved, &mut dest));
-        assert_eq!(dest, halved.bgra);
+        assert_eq!(dest, *halved.bgra);
     }
 
     #[test]
     fn a_short_frame_or_slot_is_left_alone() {
         let mut short = frame(4, 2, |_, _| [5; 4]);
-        short.bgra.truncate(8);
+        Arc::make_mut(&mut short.bgra).truncate(8);
         let mut dest = vec![0; 32];
         assert!(!write_ring_bgra(&short, &mut dest));
         let whole = frame(4, 2, |_, _| [5; 4]);

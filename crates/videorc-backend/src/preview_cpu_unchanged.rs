@@ -206,7 +206,7 @@ mod tests {
             sequence: 1,
             width: 4,
             height: 2,
-            bgra: vec![fill; 32],
+            bgra: Arc::new(vec![fill; 32]),
             at_ring_size: true,
             scene_revision: SCENE,
             source_live,

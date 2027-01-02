@@ -407,6 +407,8 @@ mod windows_encoder_recheck;
 mod windows_graphics_capture;
 #[cfg(target_os = "windows")]
 mod windows_media_foundation_encoder;
+#[cfg(target_os = "windows")]
+mod windows_mf_event_watch;
 mod windows_mf_probe;
 #[cfg(any(test, target_os = "windows"))]
 mod windows_mf_rejections;
