@@ -60,6 +60,8 @@ struct FixtureOptions {
   var y: CGFloat = 80
   var fps: Double = 30
   var panel = ""
+  var still = false
+  var shadow = true
 }
 
 func parseColor(_ text: String) -> NSColor? {
@@ -109,6 +111,8 @@ func parseOptions() -> FixtureOptions {
     case "--y": options.y = CGFloat(Double(value) ?? 80)
     case "--fps": options.fps = max(1, Double(value) ?? 30)
     case "--panel": options.panel = value
+    case "--still": options.still = value == "1"
+    case "--shadow": options.shadow = value != "0"
     default: break
     }
   }
@@ -318,6 +322,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let view = FixtureView(frame: contentRect, color: options.color, letter: options.letter)
     let panel = options.panel == "point" ? PointPanelView(frame: contentRect) : nil
     window.contentView = panel ?? view
+    window.hasShadow = options.shadow
     window.makeKeyAndOrderFront(nil)
     self.window = window
     self.view = view
@@ -325,7 +330,15 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     NSApp.activate(ignoringOtherApps: true)
 
     timer = Timer.scheduledTimer(withTimeInterval: 1.0 / options.fps, repeats: true) {
-      [weak view, weak panel] _ in
+      [weak view, weak panel, still = options.still] _ in
+      // A still window draws once, and again only around a flash.
+      if still {
+        if let view, view.flashUntil > 0, Date().timeIntervalSince1970 >= view.flashUntil {
+          view.flashUntil = 0
+          view.needsDisplay = true
+        }
+        return
+      }
       if let panel {
         panel.frameCounter &+= 1
         panel.needsDisplay = true

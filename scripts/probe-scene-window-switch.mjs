@@ -156,8 +156,19 @@ try {
 
   // Beta sits above Alpha's motion strip, never over it: both strips stay
   // visible, so neither window goes still on screen.
-  const alpha = await launchFixture(fixtures.apps.alpha, { x: 40, y: 40 })
-  const beta = await launchFixture(fixtures.apps.beta, { x: 200, y: 230 })
+  const places = trialPlaces()
+  const alpha = await launchFixture(fixtures.apps.alpha, places.alpha)
+  const beta = await launchFixture(fixtures.apps.beta, places.beta)
+  const gamma = wantsOffRuns()
+    ? await launchFixture(
+        { ...fixtures.apps.alpha, key: 'gamma', name: 'Fixture Gamma' },
+        {
+          ...places.gamma,
+          args: [...places.gamma.args, '--color', 'green', '--title', 'Fixture Gamma', '--letter', 'G']
+        }
+      )
+    : null
+  summary.trial = { places, fixtures: fixtureProcesses.map((entry) => entry.lines[0]) }
   log(
     `fixtures: alpha window ${alpha.windowId} (pid ${alpha.pid}), beta window ${beta.windowId} (pid ${beta.pid})`
   )
@@ -278,6 +289,19 @@ try {
       targets,
       record: true,
       smoke
+    })
+  }
+  if (wantsOffRuns()) {
+    const { runOffRuns } = await import('../.github/trial/w414-off.mjs')
+    summary.offRuns = await runOffRuns({
+      smoke,
+      ws,
+      sampleWs: await connectBackend(launched.connections['backend-ready'], timeoutMs),
+      renderer,
+      targets: { ...targets, gamma: { key: 'gamma', windowId: gamma.windowId } },
+      backendLog,
+      waitForScreenLive,
+      log
     })
   }
   if (wantedVariants.includes('layout')) {
@@ -1144,6 +1168,27 @@ function createGpuiDriver(smoke) {
   }
 }
 
+function wantsOffRuns() {
+  return options.variants.includes('off')
+}
+
+/** Trial: still windows side by side, or all at one place. */
+function trialPlaces() {
+  const args = ['--still', process.env.W414_STILL ?? '1', '--shadow', process.env.W414_SHADOW ?? '1']
+  const text = execFileSync('system_profiler', ['SPDisplaysDataType'], { encoding: 'utf8' })
+  const [, wide, high] = /(?:UI Looks like|Resolution): (\d+) x (\d+)/.exec(text) ?? [0, 1920, 1080]
+  // Two beside each other, clear of the menu bar and the Dock.
+  const width = Math.floor(Math.min(wide / 2 - 30, ((high - 160) / 2) * (16 / 9)) / 16) * 16
+  const size = { width, height: (width * 9) / 16, args }
+  const first = { x: 10, y: 80, ...size }
+  if (process.env.W414_PLACE === 'same') return { alpha: first, beta: first, gamma: first }
+  return {
+    alpha: first,
+    beta: { ...first, x: 20 + width },
+    gamma: { ...first, y: 90 + size.height }
+  }
+}
+
 async function waitForRecordingIdle() {
   const deadline = Date.now() + timeoutMs
   let last = null
@@ -1171,8 +1216,8 @@ async function waitForScreenLive(windowId) {
 // ---------------------------------------------------------------------------
 // Fixtures (shared with smoke:smart-scenes: scripts/lib/fixture-app-process.mjs)
 
-async function launchFixture(app, { x, y }) {
-  const fixture = await launchFixtureApp(app, { x, y, width: 1280, height: 720 })
+async function launchFixture(app, place) {
+  const fixture = await launchFixtureApp(app, { width: 1280, height: 720, ...place })
   fixtureProcesses.push(fixture)
   return fixture
 }

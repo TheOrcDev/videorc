@@ -1,0 +1,175 @@
+# Trial, never merged (W414): picks between still windows of our own on a hosted Mac, main first, then
+# with the fix, and Screen Off, Hide screen and a third pick in the middle of a pick. No camera, no
+# microphone, nothing goes live.
+name: Trial still windows on a Mac
+on:
+  push:
+    branches: [trial/w414-still-windows]
+permissions:
+  contents: read
+jobs:
+  still:
+    runs-on: macos-15
+    timeout-minutes: 170
+    env:
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      VIDEORC_APP: gpui
+      ENGINE: crates/videorc-backend/src/preview_screen.rs
+      # The main this is compared with; the fix changes that one file only.
+      MAIN: 69d8c00aafabef176c3ac2a0de734bb920c645b8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 50
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - name: Line tables only
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: The FFmpeg the app ships, and one for the checks
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
+          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
+          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
+          mkdir -p vendor/ffmpeg
+          cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" vendor/ffmpeg/current
+          chmod +x vendor/ffmpeg/current/bin/ffmpeg vendor/ffmpeg/current/bin/ffprobe
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          echo "$p/bin" >> "$GITHUB_PATH"
+          {
+            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
+            echo "VIDEORC_SMOKE_FFPROBE_PATH=$p/bin/ffprobe"
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/vendor/ffmpeg/current/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          } >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: The app with main's engine, and with the fix's
+        id: app
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/main" "$RUNNER_TEMP/fix"
+          cp "$ENGINE" "$RUNNER_TEMP/fix.rs"
+          python3 .github/trial/w414-arm.py --app
+          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          cp target/debug/videorc-backend "$RUNNER_TEMP/fix/"
+          git show "$MAIN:$ENGINE" > "$ENGINE"
+          python3 .github/trial/w414-arm.py
+          cargo build --locked -p videorc-backend --bin videorc-backend
+          cp target/debug/videorc-backend "$RUNNER_TEMP/main/"
+          cargo build --locked -p videorc-app --bin Videorc
+          pnpm build:native-preview-addon
+          for side in main fix; do cp target/debug/Videorc target/debug/videorc-mcp "$RUNNER_TEMP/$side/"; done
+          # Only the fix knows this line: the engines are the right way round.
+          grep -q 'reason=swap-superseded' "$RUNNER_TEMP/fix/videorc-backend"
+          if grep -q 'reason=swap-superseded' "$RUNNER_TEMP/main/videorc-backend"; then echo 'the fix is in the main engine'; exit 1; fi
+          git checkout -- crates
+          git diff --exit-code
+          sw_vers
+          system_profiler SPDisplaysDataType | grep -iE 'resolution|looks|metal' || true
+          cat > "$RUNNER_TEMP/one.sh" <<'SH'
+          # one.sh <name> <main|fix> <good|fault> <variants> <picks> [trial switch]
+          name=$1; side=$2; want=$3; variants=$4; picks=$5; trial=${6:-}
+          out="$RUNNER_TEMP/out/$name"; keep="$RUNNER_TEMP/keep/$name"; mkdir -p "$out" "$keep"
+          for _ in $(seq 60); do sysctl -n vm.loadavg | awk '{exit !($2 < 3)}' && break; sleep 10; done
+          rm -f /tmp/videorc-trial-w414; [ -z "$trial" ] || printf %s "$trial" > /tmp/videorc-trial-w414
+          export VIDEORC_GPUI_APP_BINARY="$RUNNER_TEMP/$side/Videorc"
+          echo "##[group]$name, load $(sysctl -n vm.loadavg)"
+          node scripts/probe-scene-window-switch.mjs --mode direct --variants "$variants" --switches "$picks" \
+            --settle-ms 900 --canvas 1920x1080 --out "$out" 2>&1 | tee "$keep/lines.txt"
+          echo '##[endgroup]'
+          rm -f /tmp/videorc-trial-w414
+          echo "=== $name, engine $side, wanted $want"
+          node .github/trial/w414-report.mjs "$out" "$want" | tee "$keep/report.txt"; judged=${PIPESTATUS[0]}
+          cp "$out"/*.json "$keep/" 2>/dev/null
+          # The keys of the run's own local sockets stay out of the evidence.
+          perl -pe 's/(token|capability|secret).*/$1 [left out]/i' "$out/dev-app.log" > "$keep/dev-app.log" 2>/dev/null
+          for file in "$out"/*.mp4; do
+            [ -f "$file" ] && ffmpeg -v error -i "$file" -vf 'fps=1,scale=480:-2' -frames:v 12 "$keep/$(basename "${file%.*}")-%02d.jpg" </dev/null
+          done
+          exit $judged
+          SH
+      - name: Main, windows without a shadow
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 12
+        env: { W414_SHADOW: '0' }
+        run: bash "$RUNNER_TEMP/one.sh" main-no-shadow main good idle,recording 30
+      - name: Main, windows with a shadow
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 12
+        env: { W414_SHADOW: '1' }
+        run: bash "$RUNNER_TEMP/one.sh" main-shadow main good idle,recording 30
+      - name: Main, without a shadow, all at one place
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 12
+        env: { W414_SHADOW: '0', W414_PLACE: same }
+        run: bash "$RUNNER_TEMP/one.sh" main-same-place main good idle,recording 30
+      - name: Main, without a shadow, the still picture turned off
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 12
+        env: { W414_SHADOW: '0' }
+        run: bash "$RUNNER_TEMP/one.sh" main-no-still-picture main good idle,recording 12 nostill
+      - name: Planted fault, the stream stays on the old window
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 12
+        env: { W414_SHADOW: '0' }
+        run: bash "$RUNNER_TEMP/one.sh" fault-old-window main fault recording 8 oldfilter
+      - name: Main, Screen Off, Hide and a third pick during a pick
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 20
+        env: { W414_SHADOW: '0' }
+        run: bash "$RUNNER_TEMP/one.sh" main-off main good off 1
+      - name: The fix, Screen Off, Hide and a third pick during a pick
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 20
+        env: { W414_SHADOW: '0' }
+        run: bash "$RUNNER_TEMP/one.sh" fix-off fix good off 1
+      - name: The fix, windows without a shadow
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 12
+        env: { W414_SHADOW: '0' }
+        run: bash "$RUNNER_TEMP/one.sh" fix-no-shadow fix good idle,recording 30
+      # After the measuring, which wants a calm Mac.
+      - name: The fix's tests, and the same tests with the fix switched off
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 45
+        run: |
+          set -uo pipefail
+          keep="$RUNNER_TEMP/keep/tests"; mkdir -p "$keep"
+          unset VIDEORC_BUNDLED_FFPROBE_PATH VIDEORC_BUNDLED_FFMPEG_PATH
+          cargo clippy --locked -p videorc-backend --all-targets -- -D warnings 2>&1 | tail -40; lint=${PIPESTATUS[0]}
+          git apply .github/trial/w414-old-switches.patch || exit 1
+          cargo test --locked -p videorc-backend --bin videorc-backend preview_screen:: -- --test-threads 3 > "$keep/with-the-fix.txt" 2>&1; green=$?
+          W414_OLD_WAIT=1 W414_OLD_END=1 cargo test --locked -p videorc-backend --bin videorc-backend preview_screen:: -- --test-threads 3 > "$keep/without-the-fix.txt" 2>&1; red=$?
+          git checkout -- crates
+          for file in with-the-fix without-the-fix; do echo "== $file"; grep -E '^test .*FAILED|^test result' "$keep/$file.txt" | sort -u; done
+          echo "lint $lint, with the fix $green (wanted 0), without it $red (wanted not 0)"
+          [ "$lint" = 0 ] && [ "$green" = 0 ] && [ "$red" != 0 ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: still-windows
+          path: ${{ runner.temp }}/keep
+          if-no-files-found: warn
+          retention-days: 14

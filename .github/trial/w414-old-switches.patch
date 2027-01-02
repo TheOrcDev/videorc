@@ -1,0 +1,24 @@
+diff --git a/crates/videorc-backend/src/preview_screen.rs b/crates/videorc-backend/src/preview_screen.rs
+index 0b20285e8..8f96584e5 100644
+--- a/crates/videorc-backend/src/preview_screen.rs
++++ b/crates/videorc-backend/src/preview_screen.rs
+@@ -2731,6 +2731,9 @@ fn queue_registered_preview_screen(
+ /// what it waits for, a start that has no stream yet opens none, and every
+ /// picture from here on is dropped.
+ fn end_screen_capture_now(slot: &mut PreviewScreenRuntime) {
++    if std::env::var_os("W414_OLD_END").is_some() {
++        return;
++    }
+     if let Some(ended) = slot.capture_ended.take() {
+         ended.store(true, Ordering::SeqCst);
+     }
+@@ -3642,6 +3645,9 @@ async fn swap_is_wanted(
+     lease: &PreviewScreenStartLease,
+     layout_intent_id: Option<u64>,
+ ) -> bool {
++    if std::env::var_os("W414_OLD_WAIT").is_some() {
++        return true;
++    }
+     screen_start_is_current(state, lease).await
+         && screen_layout_start_is_current(state, lease, layout_intent_id).await
+ }
