@@ -8059,11 +8059,30 @@ fn run_bus_owned(
             kept_for: stall
                 .chunk_kept_for(start, wall_cursor_at(Instant::now(), epoch, playout_delay)),
         };
+        let mic_captured = epoch
+            + Duration::from_nanos(
+                start.saturating_sub(logged_delay) * 1_000_000_000
+                    / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
+            );
+        let mic_audible = producer.is_some()
+            && !draining.load(Ordering::Acquire)
+            && !settings.muted_within(mic_captured, mic_captured + CHUNK_DURATION);
+        let sys_captured = epoch
+            + Duration::from_nanos(
+                start.saturating_sub(timing.system_delay_frames) * 1_000_000_000
+                    / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
+            );
+        let system_audible = system.is_some()
+            && system_raw.is_some()
+            && !draining.load(Ordering::Acquire)
+            && !system_settings.muted_within(sys_captured, sys_captured + CHUNK_DURATION);
         if let Some(rest) = separate_rest.as_ref() {
             chunk.write_for_separate_files(&mut separate_writer, draining)?;
-            rest.taps.offer_rest(
+            rest.taps.offer_rest_audible(
                 &separate_writer.microphone,
+                mic_audible,
                 system_samples.map(|_| separate_writer.system.as_slice()),
+                system_audible,
             );
             if system.as_ref().is_some_and(|slot| slot.ramp.closed()) {
                 let slot = system.take().expect("closed system slot");
@@ -8171,9 +8190,11 @@ fn run_bus_owned(
                 };
                 output = BusOutput::SeparateFilesOnly;
                 chunk.write_for_separate_files(&mut separate_writer, draining)?;
-                rest.taps.offer_rest(
+                rest.taps.offer_rest_audible(
                     &separate_writer.microphone,
+                    mic_audible,
                     system_samples.map(|_| separate_writer.system.as_slice()),
+                    system_audible,
                 );
                 separate_rest = Some(rest);
                 observe = None;
@@ -8234,14 +8255,18 @@ fn run_bus_owned(
             .clone()
         {
             if whole_for_separate {
-                taps.offer_chunk(
+                taps.offer_chunk_audible(
                     &separate_writer.microphone,
+                    mic_audible,
                     mixed.map(|_| separate_writer.system.as_slice()),
+                    system_audible,
                 );
             } else {
-                taps.offer_chunk(
+                taps.offer_chunk_audible(
                     &microphone_samples,
+                    mic_audible,
                     mixed.map(|(system_samples, _)| system_samples),
+                    system_audible,
                 );
             }
         }
@@ -8447,6 +8472,17 @@ fn run_bus_owned(
         system_lost.merge(slot.timeline.lost_ahead);
     }
     note_lost_at_stop(shared, timeline.lost_ahead, system_lost);
+    if let Some(taps) = shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .source_taps
+        .clone()
+    {
+        let active = !draining.load(Ordering::Acquire);
+        let mic_at_stop = active && producer.is_some() && !settings.load().muted;
+        let system_at_stop = active && system.is_some() && !system_settings.load().muted;
+        taps.note_stop_audible(mic_at_stop, system_at_stop);
+    }
     if let Some(rest) = separate_rest {
         rest.log(
             timeline.cursor(),

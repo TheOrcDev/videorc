@@ -545,7 +545,8 @@ impl Transport {
                         .title(stop_overrun_copy::TITLE)
                         .description(static_text_with_id(
                             "session-stop-overrun-text",
-                            stop_overrun_copy::DESCRIPTION,
+                            view.stop_overrun_description
+                                .unwrap_or(stop_overrun_copy::CLEANING_UP),
                         )),
                 )
             })
@@ -699,6 +700,7 @@ mod tests {
             blocked_reason: None,
             blocked_jump: None,
             stop_overrun: false,
+            stop_overrun_description: None,
             starts_busy: false,
         }
     }

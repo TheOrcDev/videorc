@@ -98,6 +98,51 @@ impl LostSound {
     }
 }
 
+/// What real sound a separate file ended without when Stop forced its tap
+/// closed (W427).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundShortfall {
+    /// No real sound reached the file before the tap was forced closed.
+    NoSound,
+    /// Some real sound reached the file, but the last part did not in time.
+    MissingEnd,
+}
+
+/// Timeline spans (`[from, to)` in 48 kHz frames) where the source was live
+/// and unmuted. A source that was absent or muted produces no spans, so a slow
+/// stop never warns about missing silence.
+#[derive(Debug, Default)]
+struct AudibleSpans {
+    ranges: Vec<(u64, u64)>,
+    at_stop: bool,
+}
+
+impl AudibleSpans {
+    fn record(&mut self, from: u64, to: u64) {
+        if from >= to {
+            return;
+        }
+        if let Some(last) = self.ranges.last_mut()
+            && last.1 >= from
+        {
+            last.1 = last.1.max(to);
+        } else {
+            self.ranges.push((from, to));
+        }
+    }
+
+    fn frames_in(&self, from: u64, to: u64) -> u64 {
+        if from >= to {
+            return 0;
+        }
+        self.ranges
+            .iter()
+            .filter(|(lo, hi)| *lo < to && *hi > from)
+            .map(|(lo, hi)| (*hi).min(to).saturating_sub((*lo).max(from)))
+            .sum()
+    }
+}
+
 /// What a finished file has no sound for, in samples.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MissingAtEnd {
@@ -148,6 +193,8 @@ pub struct SourceAudioTap {
     taken_bytes: Arc<AtomicU64>,
     /// `close` gave up on a muxer that stopped reading.
     forced: AtomicBool,
+    /// Spans where the source carried real, unmuted sound (W427).
+    audible: Mutex<AudibleSpans>,
 }
 
 impl std::fmt::Debug for SourceAudioTap {
@@ -231,6 +278,7 @@ impl SourceAudioTap {
             reader_left,
             taken_bytes,
             forced: AtomicBool::new(false),
+            audible: Mutex::default(),
             writer: Mutex::new(writer),
         }
     }
@@ -262,6 +310,46 @@ impl SourceAudioTap {
 
     pub fn sound_ended(&self) -> bool {
         self.sound_ended.load(Ordering::Acquire)
+    }
+
+    pub fn was_forced(&self) -> bool {
+        self.forced.load(Ordering::Acquire)
+    }
+
+    pub fn taken_frames(&self) -> u64 {
+        self.taken_bytes.load(Ordering::Acquire) / STEREO_F32_FRAME_BYTES
+    }
+
+    /// W427: when `close` had to give up before the file got its remaining
+    /// sound, tells whether real unmuted sound is missing past
+    /// `threshold_frames` (0.5 s). Absent or muted sources return `None`.
+    pub fn forced_sound_shortfall(
+        &self,
+        end: u64,
+        threshold_frames: u64,
+    ) -> Option<SoundShortfall> {
+        if !self.was_forced() {
+            return None;
+        }
+        let offered = self.offered_frames();
+        let delivered = self.taken_frames().min(offered).min(end);
+        let audible = self.audible.lock().unwrap_or_else(|p| p.into_inner());
+        let received_audible = audible.frames_in(0, delivered);
+        let undelivered_audible = audible.frames_in(delivered, offered.min(end));
+        let not_reached_audible = if audible.at_stop {
+            end.saturating_sub(offered)
+        } else {
+            0
+        };
+        let missing_audible = undelivered_audible.saturating_add(not_reached_audible);
+        if missing_audible <= threshold_frames {
+            return None;
+        }
+        if received_audible == 0 {
+            Some(SoundShortfall::NoSound)
+        } else {
+            Some(SoundShortfall::MissingEnd)
+        }
     }
 
     /// What a file that ends at sample `end` of the bus has no sound for. Final
@@ -326,19 +414,29 @@ impl SourceAudioTap {
     /// and its length is owed back as silence ahead of the next chunk that
     /// does get queued, so the file's sample position keeps tracking the bus
     /// clock.
+    #[cfg(test)]
     pub fn offer(&self, samples: &[f32]) {
-        self.offer_or_keep(samples, false);
+        self.offer_or_keep(samples, false, true);
+    }
+
+    fn offer_audible(&self, samples: &[f32], audible: bool) {
+        self.offer_or_keep(samples, false, audible);
     }
 
     /// [`Self::offer`] for the rest of the sound after the main recording has
     /// its end. The bus renders it far faster than it plays, so a full queue is
     /// no sign of a stalled muxer: what does not fit is kept, not dropped. The
     /// bus bounds how much that can be.
+    #[cfg(test)]
     fn offer_rest(&self, samples: &[f32]) {
-        self.offer_or_keep(samples, true);
+        self.offer_or_keep(samples, true, true);
     }
 
-    fn offer_or_keep(&self, samples: &[f32], keep_when_full: bool) {
+    fn offer_rest_audible(&self, samples: &[f32], audible: bool) {
+        self.offer_or_keep(samples, true, audible);
+    }
+
+    fn offer_or_keep(&self, samples: &[f32], keep_when_full: bool, audible: bool) {
         self.offered.fetch_add(1, Ordering::Relaxed);
         let sender = self.sender.lock().unwrap_or_else(|p| p.into_inner());
         // A file that is closed has all it takes: nothing is dropped.
@@ -347,6 +445,14 @@ impl SourceAudioTap {
         };
         let start = self.offered_samples.load(Ordering::Relaxed) / 2;
         let remaining = self.end_frame.load(Ordering::Acquire).saturating_sub(start);
+        let frames = (samples.len() / 2) as u64;
+        let keep_frames = remaining.min(frames);
+        if audible && keep_frames > 0 {
+            self.audible
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record(start, start + keep_frames);
+        }
         let mut owned_samples = samples.to_vec();
         let keep = remaining.saturating_mul(2).min(owned_samples.len() as u64) as usize;
         owned_samples[keep..].fill(0.0);
@@ -582,29 +688,83 @@ impl SourceAudioTaps {
     /// Offers the bus's written ingredients for one chunk. `system` is `None`
     /// while the bus runs microphone-only; the system tap then receives
     /// silence of the same length so the Screen file's track stays continuous.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn offer_chunk(&self, microphone: &[f32], system: Option<&[f32]>) {
-        self.offer_with(SourceAudioTap::offer, microphone, system);
+        self.offer_chunk_audible(microphone, true, system, system.is_some());
+    }
+
+    /// [`Self::offer_chunk`] with whether each source was live and unmuted.
+    pub fn offer_chunk_audible(
+        &self,
+        microphone: &[f32],
+        mic_audible: bool,
+        system: Option<&[f32]>,
+        system_audible: bool,
+    ) {
+        self.offer_with(
+            SourceAudioTap::offer_audible,
+            microphone,
+            mic_audible,
+            system,
+            system_audible,
+        );
     }
 
     /// [`Self::offer_chunk`] after the main recording has its end.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn offer_rest(&self, microphone: &[f32], system: Option<&[f32]>) {
-        self.offer_with(SourceAudioTap::offer_rest, microphone, system);
+        self.offer_rest_audible(microphone, true, system, system.is_some());
+    }
+
+    /// [`Self::offer_rest`] with whether each source was live and unmuted.
+    pub fn offer_rest_audible(
+        &self,
+        microphone: &[f32],
+        mic_audible: bool,
+        system: Option<&[f32]>,
+        system_audible: bool,
+    ) {
+        self.offer_with(
+            SourceAudioTap::offer_rest_audible,
+            microphone,
+            mic_audible,
+            system,
+            system_audible,
+        );
     }
 
     fn offer_with(
         &self,
-        offer: fn(&SourceAudioTap, &[f32]),
+        offer: fn(&SourceAudioTap, &[f32], bool),
         microphone: &[f32],
+        mic_audible: bool,
         system: Option<&[f32]>,
+        system_audible: bool,
     ) {
         for tap in &self.microphones {
-            offer(tap, microphone);
+            offer(tap, microphone, mic_audible);
         }
         if let Some(tap) = self.system.as_ref() {
             match system {
-                Some(system) => offer(tap, system),
-                None => offer(tap, &vec![0.0; microphone.len()]),
+                Some(system) => offer(tap, system, system_audible),
+                None => offer(tap, &vec![0.0; microphone.len()], false),
             }
+        }
+    }
+
+    /// Whether each source was live and unmuted when the bus ended at Stop.
+    pub fn note_stop_audible(&self, mic_audible: bool, system_audible: bool) {
+        for tap in &self.microphones {
+            tap.audible
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .at_stop = mic_audible;
+        }
+        if let Some(tap) = self.system.as_ref() {
+            tap.audible
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .at_stop = system_audible;
         }
     }
 
@@ -699,6 +859,7 @@ mod tests {
             reader_left: Arc::new(AtomicBool::new(false)),
             taken_bytes: Arc::new(AtomicU64::new(0)),
             forced: AtomicBool::new(false),
+            audible: Mutex::default(),
         };
         (tap, receiver)
     }
@@ -1266,5 +1427,58 @@ mod tests {
         assert_eq!(bytes.len(), 16, "four zero samples");
         assert!(bytes.iter().all(|byte| *byte == 0));
         let _ = crate::fifo::cleanup(&path);
+    }
+
+    /// W427: forced tap close reports missing real sound above 0.5 s, and
+    /// stays quiet when the source was absent, muted, or within 0.5 s.
+    #[test]
+    fn forced_sound_shortfall_ignores_absent_or_muted_sources_and_short_tails() {
+        const THRESHOLD: u64 = 24_000; // 0.5 s at 48 kHz
+        let make_tap = |chunks: &[(u64, bool)], taken_frames: u64, forced: bool| {
+            let (tap, _receiver) = queued_test_tap();
+            let mut cursor = 0_u64;
+            for &(frames, audible) in chunks {
+                let to = cursor + frames;
+                if audible {
+                    tap.audible.lock().unwrap().record(cursor, to);
+                }
+                cursor = to;
+            }
+            tap.offered_samples.store(cursor * 2, Ordering::Release);
+            tap.taken_bytes
+                .store(taken_frames * STEREO_F32_FRAME_BYTES, Ordering::Release);
+            tap.forced.store(forced, Ordering::Release);
+            tap
+        };
+
+        // Not forced: never reports a shortfall.
+        let unforced = make_tap(&[(96_000, true)], 0, false);
+        assert_eq!(unforced.forced_sound_shortfall(96_000, THRESHOLD), None);
+
+        // Forced, but no real sound source or muted the whole take: no notice.
+        let silent = make_tap(&[(96_000, false)], 0, true);
+        assert_eq!(silent.forced_sound_shortfall(96_000, THRESHOLD), None);
+
+        // Forced after receiving the unmuted first half; second half was muted.
+        let muted_tail = make_tap(&[(48_000, true), (48_000, false)], 48_000, true);
+        assert_eq!(muted_tail.forced_sound_shortfall(96_000, THRESHOLD), None);
+
+        // Forced with only 0.5 s (24,000 frames) missing: under the threshold.
+        let short_tail = make_tap(&[(96_000, true)], 72_000, true);
+        assert_eq!(short_tail.forced_sound_shortfall(96_000, THRESHOLD), None);
+
+        // Forced with 0 bytes taken on an unmuted take: no sound.
+        let no_sound = make_tap(&[(96_000, true)], 0, true);
+        assert_eq!(
+            no_sound.forced_sound_shortfall(96_000, THRESHOLD),
+            Some(SoundShortfall::NoSound)
+        );
+
+        // Forced partway through an unmuted take with > 0.5 s remaining: missing end.
+        let missing_end = make_tap(&[(96_000, true)], 48_000, true);
+        assert_eq!(
+            missing_end.forced_sound_shortfall(96_000, THRESHOLD),
+            Some(SoundShortfall::MissingEnd)
+        );
     }
 }

@@ -1396,6 +1396,10 @@ impl FfmpegProgressBeacon {
         self.legs_abandoned.store(true, Ordering::Release);
     }
 
+    fn legs_abandoned(&self) -> bool {
+        self.legs_abandoned.load(Ordering::Acquire)
+    }
+
     /// The recording was whole when FFmpeg ended: Videorc let go of legs that
     /// were only reconnecting, or every output that is not a stream leg (the
     /// file) had already written its trailer and closed (issue #1623).
@@ -10200,29 +10204,78 @@ async fn stop_recording_serialized(state: AppState) -> Result<RecordingStatus> {
             Ok(final_status)
         }
         None => {
-            // The escalation ladder (quit -> TERM -> KILL) overran the finalize
-            // window — almost always a stream endpoint that stopped responding.
-            // Say so instead of returning a bare "Stopping" that strands the UI
-            // with no explanation until the user finds Force stop.
+            // W427: describe only what is still open right now instead of
+            // always blaming a stream endpoint.
+            let (recording_open, stream_open) = {
+                let guard = state.recording.lock().await;
+                stop_overrun_open_outputs(guard.as_ref(), &wait_session_id)
+            };
+            let message = stop_overrun_message(recording_open, stream_open);
             let _ = emit_health_event(
                 &state,
                 Some(&wait_session_id),
                 HealthLevel::Warn,
                 "recording-stop-finalize-overrun",
-                "Stopping is taking longer than expected. A stream endpoint is not responding. The session is being shut down in the background; Force stop ends it immediately.",
+                message,
             );
             if let Some(error) = stop_io_error {
                 return Err(error
                     .context("FFmpeg stop I/O failed; the escalation fallback is still running"));
             }
             let mut status = status;
-            status.message = Some(
-                "A stream endpoint is not responding; finishing the stop in the background."
-                    .to_string(),
-            );
+            status.message = Some(message.to_string());
             Ok(status)
         }
     }
+}
+
+fn stop_overrun_open_outputs(active: Option<&ActiveRecording>, session_id: &str) -> (bool, bool) {
+    let Some(active) = active.filter(|active| active.session_id == session_id) else {
+        return (false, false);
+    };
+    let recording_open = active.output_path.is_some()
+        && !active.replay_only
+        && !active.ffmpeg_progress.stop_left_recording_intact();
+    let ledger = active.ffmpeg_progress.output_ledger();
+    let all_legs_closed = ledger.complete()
+        && if ledger.legs.is_empty() {
+            ledger
+                .announced
+                .iter()
+                .all(|index| ledger.closed.contains(index))
+        } else {
+            ledger
+                .legs
+                .keys()
+                .all(|index| ledger.closed.contains(index))
+        };
+    let stream_open =
+        active.stream_url.is_some() && !active.ffmpeg_progress.legs_abandoned() && !all_legs_closed;
+    (recording_open, stream_open)
+}
+
+fn stop_overrun_message(recording_open: bool, stream_open: bool) -> &'static str {
+    match (recording_open, stream_open) {
+        (false, true) => "Videorc is still closing the stream. Force stop ends it now.",
+        (true, true) => {
+            "Videorc is still finishing your recording and stream. Force stop ends it now; the end of your recording may be lost, and a very short one may not open."
+        }
+        (true, false) => {
+            "Videorc is still finishing your recording. Force stop ends it now; the end of your recording may be lost, and a very short one may not open."
+        }
+        (false, false) => "Videorc is still cleaning up. Force stop ends it now.",
+    }
+}
+
+fn main_recording_is_complete_for_separate_sound_notice(
+    terminal_status: &RecordingStatus,
+    has_output_path: bool,
+    native_audio_stats: Option<&NativeAudioStats>,
+) -> bool {
+    terminal_status.state == RecordingState::Idle
+        && has_output_path
+        && native_audio_stats
+            .is_none_or(|stats| stats.sound_missing.is_none() && stats.silence_verdict().is_none())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14264,6 +14317,8 @@ async fn monitor_session(
     // Plan 157: per-role outcomes of the ISO writers, committed as Library
     // rows below whatever the Combined leg's verdict is (the files are real).
     let mut source_iso_finished: Option<Vec<crate::source_iso::FinishedSourceIsoRole>> = None;
+    let mut source_iso_sound_shortfalls: Vec<crate::source_iso::SeparateFileSoundReport> =
+        Vec::new();
 
     #[cfg(target_os = "windows")]
     if let Some(mut active) = retired_active {
@@ -14371,7 +14426,9 @@ async fn monitor_session(
             let _ = pump.destroy_preview();
         }
         if let Some(source_iso) = active.source_iso.take() {
-            source_iso_finished = Some(source_iso.finish(&state).await);
+            let report = source_iso.finish(&state).await;
+            source_iso_sound_shortfalls = report.sound_shortfalls;
+            source_iso_finished = Some(report.roles);
         }
         teardown_current_windows_d3d11_presenter(&state, "windows-d3d11-recording-process-exited")
             .await;
@@ -14423,7 +14480,9 @@ async fn monitor_session(
         )
         .await;
         if let Some(source_iso) = source_iso {
-            source_iso_finished = Some(source_iso.finish(&state).await);
+            let report = source_iso.finish(&state).await;
+            source_iso_sound_shortfalls = report.sound_shortfalls;
+            source_iso_finished = Some(report.roles);
         }
         // The bridge writer no longer reads the frame store: hand the armed
         // preview compositor back (or stop it when no surface is live).
@@ -15363,7 +15422,26 @@ async fn monitor_session(
     state.capture_interruption.capture_finished();
     #[cfg(target_os = "linux")]
     let clips_only = terminal_status.replay_only;
+    let main_recording_complete = main_recording_is_complete_for_separate_sound_notice(
+        &terminal_status,
+        output_path.is_some(),
+        monitored_recording.native_audio_stats.as_ref(),
+    );
     state.emit_event("recording.status", terminal_status);
+    if !performance_check_session
+        && let Some(message) = crate::source_iso::separate_files_sound_incomplete_message(
+            &source_iso_sound_shortfalls,
+            main_recording_complete,
+        )
+    {
+        let _ = emit_health_event(
+            &state,
+            Some(&stop_timeline_session_id),
+            HealthLevel::Warn,
+            crate::source_iso::HEALTH_SOUND_INCOMPLETE,
+            &message,
+        );
+    }
     publish_stop_timeline(&state, &stop_timeline_session_id, terminal_outcome).await;
     if let Some(job) = pending_finalization_job.take() {
         if performance_check_session {
@@ -67529,5 +67607,68 @@ mod low_end_windows_recording_tests {
             .observe("Error writing trailer: No space left on device");
         let category = progress.evidence.lock().unwrap().tail.first_fatal_category;
         assert_eq!(category, Some(FFMPEG_DISK_FULL_CATEGORY));
+    }
+
+    /// W427: the slow-stop message names only what is still open and never
+    /// blames a stream destination by default.
+    #[test]
+    fn stop_overrun_message_is_truthful_for_all_four_cases() {
+        assert_eq!(
+            stop_overrun_message(false, true),
+            "Videorc is still closing the stream. Force stop ends it now."
+        );
+        assert_eq!(
+            stop_overrun_message(true, true),
+            "Videorc is still finishing your recording and stream. Force stop ends it now; the end of your recording may be lost, and a very short one may not open."
+        );
+        assert_eq!(
+            stop_overrun_message(true, false),
+            "Videorc is still finishing your recording. Force stop ends it now; the end of your recording may be lost, and a very short one may not open."
+        );
+        assert_eq!(
+            stop_overrun_message(false, false),
+            "Videorc is still cleaning up. Force stop ends it now."
+        );
+        assert_eq!(stop_overrun_open_outputs(None, "s1"), (false, false));
+    }
+
+    /// W427: the main recording is only called complete when it finished Idle
+    /// with an output file and no missing or silent audio of its own.
+    #[test]
+    fn main_recording_completeness_for_separate_sound_notice_requires_clean_idle_take() {
+        let mut status = idle_status();
+        assert!(main_recording_is_complete_for_separate_sound_notice(
+            &status, true, None
+        ));
+        assert!(!main_recording_is_complete_for_separate_sound_notice(
+            &status, false, None
+        ));
+        status.state = RecordingState::Failed;
+        assert!(!main_recording_is_complete_for_separate_sound_notice(
+            &status, true, None
+        ));
+        status.state = RecordingState::Idle;
+        let with_missing = NativeAudioStats {
+            selected_input: true,
+            device_name: "Mic".into(),
+            captured_frames: 48_000,
+            dropped_frames: 0,
+            capture_session_peak: 0.25,
+            received_capture_frames: 48_000,
+            recording_window_opened: true,
+            input_state: crate::audio::NativeAudioInputState::Live,
+            source_loss_after_ms: None,
+            unreported_source_loss_after_ms: vec![],
+            unreported_recoveries: vec![],
+            unreported_output_stalls: vec![],
+            sound_missing: Some((2_000, "Missing sound.".into())),
+            unreported_denoise_events: vec![],
+            system_audio: None,
+        };
+        assert!(!main_recording_is_complete_for_separate_sound_notice(
+            &status,
+            true,
+            Some(&with_missing),
+        ));
     }
 }

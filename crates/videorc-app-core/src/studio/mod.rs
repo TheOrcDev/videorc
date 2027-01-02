@@ -492,6 +492,7 @@ pub struct SessionView {
     /// What a Stop shown now is for ([`SessionState::stop_target`]).
     pub stop_target: Option<StopTarget>,
     pub stop_overrun: bool,
+    pub stop_overrun_message: Option<String>,
     /// The End livestream question, while it waits.
     pub stop_confirmation: Option<StopConfirmation>,
     /// The refused start, until the next attempt or a dismiss.
@@ -2169,8 +2170,9 @@ impl<B: StudioBackend> Studio<B> {
                     ) {
                         inner.system_audio_issue = Some((session_id, issue));
                     }
+                    let overrun_message = event.message.clone();
                     if inner.health.push_event(*event) {
-                        inner.session.note_stop_overrun();
+                        inner.session.note_stop_overrun_message(overrun_message);
                     }
                     commands
                 };
@@ -5233,6 +5235,7 @@ impl<B: StudioBackend> Studio<B> {
                 stop_pending: session.stop_pending(),
                 stop_target: session.stop_target(),
                 stop_overrun: session.stop_overrun(),
+                stop_overrun_message: session.stop_overrun_message().map(str::to_string),
                 stop_confirmation: session.stop_confirmation().cloned(),
                 start_failure: session.start_failure().cloned(),
                 notice,

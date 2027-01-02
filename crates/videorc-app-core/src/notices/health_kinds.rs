@@ -365,6 +365,10 @@ pub const HEALTH_KINDS: &[(&str, HealthRow)] = &[
         "separate-source-recordings-encoder-limit",
         HealthRow::Custom,
     ),
+    (
+        "separate-source-recordings-sound-incomplete",
+        HealthRow::Custom,
+    ),
     ("recording-quality-not-100", HealthRow::Custom),
     ("recording-startup-cadence-unsteady", HealthRow::Custom),
     ("recording-output-stepped-down", HealthRow::Custom),
