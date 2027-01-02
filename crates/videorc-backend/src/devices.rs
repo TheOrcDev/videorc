@@ -1849,11 +1849,138 @@ pub async fn probe_avfoundation_devices(
 /// How long one `ffmpeg -list_devices` may run before it is stopped.
 const AVFOUNDATION_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
+#[cfg(test)]
+struct TestAvFoundationProbeState {
+    listing: String,
+    invocations: usize,
+    last_outcome: Option<Result<usize, String>>,
+}
+
+#[cfg(test)]
+fn test_avfoundation_probes()
+-> &'static Mutex<std::collections::HashMap<String, TestAvFoundationProbeState>> {
+    static PROBES: OnceLock<Mutex<std::collections::HashMap<String, TestAvFoundationProbeState>>> =
+        OnceLock::new();
+    PROBES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) struct TestAvFoundationProbeGuard {
+    ffmpeg_path: String,
+}
+
+#[cfg(test)]
+impl TestAvFoundationProbeGuard {
+    pub(crate) fn path(&self) -> &str {
+        &self.ffmpeg_path
+    }
+
+    pub(crate) fn set_listing(&self, listing: impl Into<String>) {
+        if let Some(entry) = test_avfoundation_probes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&self.ffmpeg_path)
+        {
+            entry.listing = listing.into();
+        }
+    }
+
+    pub(crate) fn invocations(&self) -> usize {
+        test_avfoundation_probes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.ffmpeg_path)
+            .map_or(0, |entry| entry.invocations)
+    }
+
+    pub(crate) fn diagnostics(&self) -> String {
+        let probes = test_avfoundation_probes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match probes.get(&self.ffmpeg_path) {
+            Some(entry) => format!(
+                "path={} invocations={} last_outcome={:?}",
+                self.ffmpeg_path, entry.invocations, entry.last_outcome
+            ),
+            None => format!("path={} unregistered", self.ffmpeg_path),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestAvFoundationProbeGuard {
+    fn drop(&mut self) {
+        test_avfoundation_probes()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.ffmpeg_path);
+    }
+}
+
+/// Registers an in-process AVFoundation `-list_devices` stand-in keyed by a
+/// unique fake `ffmpeg_path`. Exercises the real lookup, parser, cache, and
+/// resolution path without spawning a shell/batch script against
+/// [`AVFOUNDATION_PROBE_TIMEOUT`].
+#[cfg(test)]
+pub(crate) fn register_test_avfoundation_probe(
+    label: &str,
+    devices_listing: impl Into<String>,
+) -> TestAvFoundationProbeGuard {
+    let ffmpeg_path = format!("test-avfoundation-probe://{label}-{}", uuid::Uuid::new_v4());
+    test_avfoundation_probes()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            ffmpeg_path.clone(),
+            TestAvFoundationProbeState {
+                listing: devices_listing.into(),
+                invocations: 0,
+                last_outcome: None,
+            },
+        );
+    TestAvFoundationProbeGuard { ffmpeg_path }
+}
+
+#[cfg(test)]
+fn run_registered_test_avfoundation_probe(
+    ffmpeg_path: &str,
+) -> Option<Result<Vec<AvFoundationDevice>, String>> {
+    let mut probes = test_avfoundation_probes()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = probes.get_mut(ffmpeg_path)?;
+    entry.invocations += 1;
+    let result = parse_avfoundation_probe_output(&entry.listing);
+    entry.last_outcome = Some(result.as_ref().map(Vec::len).map_err(Clone::clone));
+    Some(result)
+}
+
+fn parse_avfoundation_probe_output(text: &str) -> Result<Vec<AvFoundationDevice>, String> {
+    let parsed = parse_avfoundation_devices(text);
+
+    if parsed.is_empty() {
+        Err(if text.trim().is_empty() {
+            "FFmpeg returned no avfoundation device output".to_string()
+        } else {
+            text.lines()
+                .next()
+                .unwrap_or("No devices found")
+                .to_string()
+        })
+    } else {
+        Ok(parsed)
+    }
+}
+
 /// Always spawns FFmpeg. The device picker uses this so a freshly plugged device
 /// appears immediately; its result refreshes the cache for the start path.
 pub async fn probe_avfoundation_devices_uncached(
     ffmpeg_path: &str,
 ) -> Result<Vec<AvFoundationDevice>, String> {
+    #[cfg(test)]
+    if let Some(result) = run_registered_test_avfoundation_probe(ffmpeg_path) {
+        return result;
+    }
     probe_avfoundation_devices_within(ffmpeg_path, AVFOUNDATION_PROBE_TIMEOUT).await
 }
 
@@ -1895,20 +2022,7 @@ async fn probe_avfoundation_devices_within(
         String::from_utf8_lossy(&output.stderr),
         String::from_utf8_lossy(&output.stdout)
     );
-    let parsed = parse_avfoundation_devices(&text);
-
-    if parsed.is_empty() {
-        Err(if text.trim().is_empty() {
-            "FFmpeg returned no avfoundation device output".to_string()
-        } else {
-            text.lines()
-                .next()
-                .unwrap_or("No devices found")
-                .to_string()
-        })
-    } else {
-        Ok(parsed)
-    }
+    parse_avfoundation_probe_output(&text)
 }
 
 fn parse_volume_db(text: &str, label: &str) -> Option<f64> {
@@ -2365,6 +2479,122 @@ mod tests {
         let still_alive = alive();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!still_alive, "the timed-out probe {pid} is still running");
+    }
+
+    #[tokio::test]
+    async fn avfoundation_probe_reads_devices_from_child_process_and_reports_failures() {
+        let dir =
+            std::env::temp_dir().join(format!("videorc-avf-probe-child-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listing = "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+                       [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+                       [AVFoundation indev @ 0x1] [3] Capture screen 0\n";
+        let devices_file = dir.join("avf-devices.txt");
+        std::fs::write(&devices_file, listing).unwrap();
+
+        #[cfg(unix)]
+        let script = {
+            use std::os::unix::fs::PermissionsExt;
+            let draft = dir.join("fake-avf-ffmpeg.sh");
+            std::fs::write(
+                &draft,
+                format!(
+                    "#!/bin/sh\ncat \"{}\" >&2\nexit 1\n",
+                    devices_file.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Copied by a child: a process another test starts meanwhile can hold
+            // a file this one wrote open, and then it does not run (ETXTBSY).
+            let script = dir.join("fake-avf-ffmpeg");
+            let copied = std::process::Command::new("cp")
+                .args([&draft, &script])
+                .status();
+            assert!(copied.is_ok_and(|copied| copied.success()));
+            script
+        };
+        #[cfg(windows)]
+        let script = {
+            let script = dir.join("fake-avf-ffmpeg.cmd");
+            std::fs::write(
+                &script,
+                format!(
+                    "@echo off\r\ntype \"{}\" 1>&2\r\nexit /b 1\r\n",
+                    devices_file.display()
+                ),
+            )
+            .unwrap();
+            script
+        };
+
+        let started = Instant::now();
+        let child_result =
+            probe_avfoundation_devices_within(script.to_str().unwrap(), Duration::from_secs(60))
+                .await;
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        let child_devices = child_result
+            .unwrap_or_else(|error| panic!("real child probe failed after {elapsed:?}: {error}"));
+        assert_eq!(
+            child_devices,
+            vec![
+                AvFoundationDevice {
+                    uid_hex: None,
+                    index: 0,
+                    name: "FaceTime HD Camera".to_string(),
+                    kind: AvFoundationDeviceKind::Video,
+                },
+                AvFoundationDevice {
+                    uid_hex: None,
+                    index: 3,
+                    name: "Capture screen 0".to_string(),
+                    kind: AvFoundationDeviceKind::Video,
+                },
+            ]
+        );
+
+        let missing = format!("nonexistent-ffmpeg-binary-w491-{}", uuid::Uuid::new_v4());
+        let missing_err = probe_avfoundation_devices_uncached(&missing)
+            .await
+            .expect_err("a missing FFmpeg binary must fail with a start error");
+        assert!(
+            missing_err.starts_with(&format!("Could not run {missing}:")),
+            "unexpected missing-binary error: {missing_err}"
+        );
+
+        let probe = register_test_avfoundation_probe("probe-diagnostics", "");
+        let empty_err = probe_avfoundation_devices_uncached(probe.path())
+            .await
+            .expect_err("empty listing must fail");
+        assert_eq!(empty_err, "FFmpeg returned no avfoundation device output");
+        assert_eq!(probe.invocations(), 1);
+        assert!(
+            probe
+                .diagnostics()
+                .contains("FFmpeg returned no avfoundation device output"),
+            "{}",
+            probe.diagnostics()
+        );
+
+        probe.set_listing("avfoundation: device list unavailable\n");
+        let unparsed_err = probe_avfoundation_devices_uncached(probe.path())
+            .await
+            .expect_err("unparseable listing must fail with the first output line");
+        assert_eq!(unparsed_err, "avfoundation: device list unavailable");
+        assert_eq!(probe.invocations(), 2);
+
+        probe.set_listing(listing);
+        let devices = probe_avfoundation_devices_uncached(probe.path())
+            .await
+            .expect("valid listing must parse");
+        assert_eq!(devices.len(), 2);
+        assert_eq!(probe.invocations(), 3);
+        assert!(
+            probe.diagnostics().contains("Ok(2)"),
+            "{}",
+            probe.diagnostics()
+        );
     }
 
     #[tokio::test]

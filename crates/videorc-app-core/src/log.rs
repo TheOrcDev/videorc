@@ -152,6 +152,14 @@ pub fn format_file_line(level: Level, message: &str, timestamp: &str) -> String 
     format!("{timestamp} [{}] {message}\n", level.as_str())
 }
 
+/// The log's file number `index`, the live one first.
+pub(crate) fn rotated_path(path: &Path, index: usize) -> PathBuf {
+    match index {
+        0 => path.to_path_buf(),
+        _ => PathBuf::from(format!("{}.{index}", path.display())),
+    }
+}
+
 /// Rotating on-disk sink: `path`, `path.1`, … `path.<max_files - 1>`.
 pub struct RotatingLogFile {
     path: PathBuf,
@@ -179,11 +187,9 @@ impl RotatingLogFile {
 
     /// The files this sink owns, newest first.
     pub fn rotated_paths(&self) -> Vec<PathBuf> {
-        let mut paths = vec![self.path.clone()];
-        for index in 1..self.limits.max_files {
-            paths.push(PathBuf::from(format!("{}.{index}", self.path.display())));
-        }
-        paths
+        (0..self.limits.max_files)
+            .map(|index| rotated_path(&self.path, index))
+            .collect()
     }
 
     /// Appends one line; the first failure disables the sink and is returned,
