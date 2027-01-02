@@ -3605,6 +3605,12 @@ impl PerSource {
             system: self.system + other.system,
         }
     }
+
+    /// Never the sum: a second without the microphone and system audio is one
+    /// second.
+    fn most(self) -> u64 {
+        self.microphone.max(self.system)
+    }
 }
 
 /// W162: the take's missing sound and what was said about it. Every loss to a
@@ -3614,9 +3620,12 @@ impl PerSource {
 /// a device's clock does that on a fast computer too.
 #[derive(Debug, Default)]
 struct MissingSound {
-    /// Of the source that lost most, never the sum: a second without the
-    /// microphone and system audio is one second.
+    /// Of the source that lost most ([`PerSource::most`]).
     frames: u64,
+    /// W424: what each source lost while it was not muted.
+    heard: PerSource,
+    /// All that each source had lost at the last look.
+    seen: PerSource,
     said_ms: u64,
     said_at: Option<Instant>,
 }
@@ -3627,12 +3636,33 @@ const MISSING_SOUND_SAY_MS: u64 = 1_000;
 const MISSING_SOUND_SAY_AGAIN_AFTER: Duration = Duration::from_secs(15);
 
 impl MissingSound {
-    /// The total when it is time to say it; `finished` says what the take
-    /// ended with, if that is news.
+    /// What each source has lost by now. W424: what it lost while `muted`
+    /// (microphone, system audio) would have been silent anyway, so nobody
+    /// misses it. Asked only when something was lost.
+    fn note(&mut self, lost: PerSource, muted: impl FnOnce() -> (bool, bool)) {
+        let new = PerSource {
+            microphone: lost.microphone.saturating_sub(self.seen.microphone),
+            system: lost.system.saturating_sub(self.seen.system),
+        };
+        if new == PerSource::default() {
+            return;
+        }
+        self.seen = self.seen.plus(new);
+        let (microphone_muted, system_muted) = muted();
+        self.heard = self.heard.plus(PerSource {
+            microphone: if microphone_muted { 0 } else { new.microphone },
+            system: if system_muted { 0 } else { new.system },
+        });
+        self.frames = self.heard.most();
+    }
+
+    /// The total when it is time to say it. W424: `finished` always says what
+    /// the take ended with, so no "so far" stays behind and the Library has
+    /// the whole amount.
     fn claim(&mut self, now: Instant, finished: bool) -> Option<u64> {
         let missing_ms = self.frames * 1_000 / 48_000;
         let due = if finished {
-            missing_ms >= self.said_ms + MISSING_SOUND_SAY_MS
+            missing_ms >= MISSING_SOUND_SAY_MS
         } else {
             missing_ms >= MISSING_SOUND_SAY_MS
                 && self.said_at.is_none_or(|said_at| {
@@ -3919,14 +3949,13 @@ impl OutputStall {
         })
     }
 
-    /// W162: the sound missing so far, in frames, of the source that misses
-    /// most. An episode that is still open counts.
-    fn sound_missing(&self, written: BusWritten) -> u64 {
+    /// W162: the sound each source misses so far. An episode that is still open
+    /// counts.
+    fn sound_missing(&self, written: BusWritten) -> PerSource {
         let open = self.episode.map_or(PerSource::default(), |episode| {
             episode.pause.undelivered(written)
         });
-        let missing = written.lost.plus(self.undelivered).plus(open);
-        missing.microphone.max(missing.system)
+        written.lost.plus(self.undelivered).plus(open)
     }
 
     /// Issue #3214: a PCM write waited `wait` on the reader.
@@ -5324,7 +5353,15 @@ impl PendingHandoff {
         self
     }
 
-    fn poll(&mut self, epoch: Instant, now: Instant, settings: &AudioProcessingSettingsHandle) {
+    /// `now` is read for each buffer once it is here: a device hands buffers
+    /// over while this drains them, and against a time read before that, sound
+    /// captured since then counts as not yet captured and is thrown away.
+    fn poll(
+        &mut self,
+        epoch: Instant,
+        now: impl Fn() -> Instant,
+        settings: &AudioProcessingSettingsHandle,
+    ) {
         let Some(candidate) = self.command.candidate.as_ref() else {
             return;
         };
@@ -5334,7 +5371,7 @@ impl PendingHandoff {
         loop {
             match receiver.try_recv() {
                 Ok(mut frame) => {
-                    if !valid_fresh_frame(&frame, now) {
+                    if !valid_fresh_frame(&frame, now()) {
                         self.pcm.counters.discarded_frames += frame.frame_count() as u64;
                         continue;
                     }
@@ -7380,7 +7417,7 @@ fn run_bus_owned(
             );
         }
         if let Some(pending) = pending.as_mut() {
-            pending.poll(epoch, Instant::now(), settings);
+            pending.poll(epoch, Instant::now, settings);
         }
         if let Some(stats) = producer_stats.as_ref() {
             let drops = stats.dropped_frames();
@@ -8327,7 +8364,19 @@ fn run_bus_owned(
         ));
         {
             let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-            shared.missing_sound.frames = sound_missing;
+            shared.missing_sound.note(sound_missing, || {
+                // A loss lies between what this chunk captured and now.
+                let now = Instant::now();
+                let captured = epoch
+                    + Duration::from_nanos(
+                        start.saturating_sub(logged_delay) * 1_000_000_000
+                            / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
+                    );
+                let muted = |settings: &AudioProcessingSettingsHandle| {
+                    settings.load().muted || settings.muted_within(captured, now)
+                };
+                (muted(settings), muted(system_settings))
+            });
             shared.status.sample_cursor = timeline.cursor();
             shared.status.counters = after;
             // Plan 200 A2: clipping counts on every path.
@@ -9048,7 +9097,13 @@ fn write_rendered_chunk(
     mut wait: impl FnMut(),
 ) -> io::Result<WrittenChunk> {
     let started = now();
-    let deadline = started + OUTPUT_WRITE_DEADLINE;
+    let mut deadline = started + OUTPUT_WRITE_DEADLINE;
+    // Only time this loop ran counts against the output. A computer that
+    // slept, or paused the whole backend, comes back with the deadline long
+    // past, and FFmpeg slept too: it has not refused anything yet. Each gap
+    // still costs [`BUS_UNWATCHED_AFTER`], so a loop that only ever runs late
+    // reaches the deadline too.
+    let mut watch = BusWatch::new(started);
     bytes.clear();
     bytes.resize(samples * 4, 0);
     let mut written = 0;
@@ -9062,6 +9117,7 @@ fn write_rendered_chunk(
             ));
         }
         let clock = now();
+        deadline += watch.look(clock).saturating_sub(BUS_UNWATCHED_AFTER);
         if clock >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -10676,10 +10732,70 @@ mod tests {
             &AtomicBool::new(false),
             &AtomicBool::new(false),
             || now.get(),
-            || now.set(now.get() + OUTPUT_WRITE_DEADLINE),
+            || now.set(now.get() + OUTPUT_WRITE_DEADLINE + Duration::from_secs(8)),
+        )
+        .expect("a computer that slept has refused nothing")
+        .written;
+        // The slept-through chunk is stale, so it is silence, but the output
+        // goes on.
+        assert!(result.samples.iter().all(|sample| *sample == 0.0));
+        assert_eq!(writer.bytes.len(), 960 * 4);
+
+        /// An FFmpeg that never reads again.
+        struct Wedged;
+        impl Write for Wedged {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let started = now.get();
+        let slept = std::cell::Cell::new(false);
+        let result = write_chunk_with_clock(
+            &mut Wedged,
+            &[0.8; 960],
+            &settings,
+            FoldPlan::one_shot(&[0.8; 960], 2),
+            PeakLimiter::default(),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            || now.get(),
+            || {
+                // One sleep in the middle buys no more than its own length.
+                let step = if slept.replace(true) {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(60)
+                };
+                now.set(now.get() + step);
+            },
         );
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
-        assert!(writer.bytes.is_empty());
+        let waited = now.get() - started;
+        let allowed = Duration::from_secs(60) + OUTPUT_WRITE_DEADLINE;
+        assert!(waited <= allowed && waited + Duration::from_millis(400) > allowed);
+
+        // A starved computer that comes round only every 300 ms still gives
+        // up: every one of those gaps counts for 250 ms.
+        let started = now.get();
+        let result = write_chunk_with_clock(
+            &mut Wedged,
+            &[0.8; 960],
+            &settings,
+            FoldPlan::one_shot(&[0.8; 960], 2),
+            PeakLimiter::default(),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            || now.get(),
+            || {
+                let next = now.get() + Duration::from_millis(300);
+                assert!(next - started < OUTPUT_WRITE_DEADLINE * 2, "never gives up");
+                now.set(next);
+            },
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
         let stop = AtomicBool::new(false);
         let mut writer = BlockOnce {
             bytes: vec![],
@@ -11663,7 +11779,7 @@ mod tests {
             let mut packet = frame(0.7, 480);
             packet.captured_at = end;
             sender.send(packet).unwrap();
-            handoff.poll(epoch, end, &settings);
+            handoff.poll(epoch, || end, &settings);
             let queued: Vec<f32> = handoff
                 .pcm
                 .packets
@@ -11673,6 +11789,32 @@ mod tests {
             assert_eq!(queued.len(), 960);
             assert!(queued.iter().all(|sample| *sample == heard), "{heard}");
         }
+    }
+
+    /// The new microphone keeps sending while the bus takes its buffers in.
+    /// One captured after the bus began to is kept: thrown away, it was a hole
+    /// in the recording soon after the change.
+    #[test]
+    fn sound_that_comes_in_while_a_handoff_drains_is_kept() {
+        let epoch = Instant::now();
+        let (mut handoff, sender) = handoff(epoch, 0, epoch);
+        assert_eq!(handoff.cutover, 480);
+        for packet in 1..=3_u64 {
+            let mut sound = frame(0.7, 480);
+            sound.timestamp_micros = packet * 10_000;
+            sound.captured_at = epoch + CHUNK_DURATION * (packet as u32 + 1);
+            sender.send(sound).unwrap();
+        }
+        // Each look at the clock is a buffer later, as on a computer that
+        // pauses this thread.
+        let clock = std::cell::Cell::new(epoch + CHUNK_DURATION);
+        let now = || {
+            clock.set(clock.get() + CHUNK_DURATION);
+            clock.get()
+        };
+        handoff.poll(epoch, now, &unmuted());
+        assert_eq!(handoff.pcm.counters.discarded_frames, 0);
+        assert!(handoff.pcm.covers(480, 3 * 480), "no hole in the new sound");
     }
 
     fn handoff(
@@ -11736,7 +11878,7 @@ mod tests {
                 // The buffer came 9 ms before the pass that picks it up.
                 packet.captured_at = now - Duration::from_millis(9 + reported_ms);
                 sender.send(packet).unwrap();
-                handoff.poll(epoch, now, &unmuted());
+                handoff.poll(epoch, || now, &unmuted());
                 match handoff.action(cursor_at(now), now, false) {
                     HandoffAction::Continue => {}
                     HandoffAction::RampOld => handoff.old_ramped_down = true,
@@ -11800,7 +11942,7 @@ mod tests {
         second.timestamp_micros = 21_250;
         second.captured_at = epoch + Duration::from_nanos(1_520 * 1_000_000_000 / 48_000);
         sender.send(second).unwrap();
-        handoff.poll(epoch, epoch + Duration::from_millis(35), &unmuted());
+        handoff.poll(epoch, || epoch + Duration::from_millis(35), &unmuted());
         assert!(handoff.ready());
         assert_eq!(handoff.pcm.counters.discarded_frames, 240);
         assert!(handoff.pcm.packets.iter().all(|packet| packet.start >= 960));
@@ -11839,7 +11981,7 @@ mod tests {
         let (mut handoff, sender) = handoff(epoch, 0, epoch);
         handoff.pcm.push(1, 480, frame(0.7, 480));
         drop(sender);
-        handoff.poll(epoch, epoch, &unmuted());
+        handoff.poll(epoch, || epoch, &unmuted());
         assert_eq!(handoff.action(0, epoch, false), HandoffAction::Cancel);
         assert_eq!(handoff.action(0, epoch, true), HandoffAction::Cancel);
         assert_eq!(
@@ -13858,16 +14000,18 @@ mod mix_tests {
         thread::JoinHandle<Vec<u8>>,
         tokio::sync::watch::Receiver<usize>,
     ) {
-        spawn_fifo_reader_with_stall(path, None)
+        spawn_fifo_reader_with_stall(path, None, Default::default())
     }
 
     /// A reader that, once it has read `stall.0` frames, stops draining the
     /// FIFO for `stall.1`: FFmpeg pausing its audio input while its video
-    /// input is late (plan 076). One that pauses for ever ([`Duration::MAX`])
-    /// leaves: FFmpeg with all the sound it needs.
+    /// input is late (plan 076). `goes_on` ends the pause early. One that
+    /// pauses for ever ([`Duration::MAX`]) leaves: FFmpeg with all the sound it
+    /// needs.
     fn spawn_fifo_reader_with_stall(
         path: PathBuf,
         mut stall: Option<(usize, Duration)>,
+        goes_on: Arc<AtomicBool>,
     ) -> (
         thread::JoinHandle<Vec<u8>>,
         tokio::sync::watch::Receiver<usize>,
@@ -13904,7 +14048,12 @@ mod mix_tests {
                         return bytes;
                     }
                     stall = None;
-                    thread::sleep(pause);
+                    let over = Instant::now() + pause;
+                    while !goes_on.load(Ordering::Acquire)
+                        && let Some(left) = over.checked_duration_since(Instant::now())
+                    {
+                        thread::sleep(left.min(Duration::from_millis(5)));
+                    }
                     last_data = Instant::now();
                 }
                 match file.read(&mut buffer) {
@@ -14279,6 +14428,8 @@ mod mix_tests {
         session: SessionAudio,
         reader: thread::JoinHandle<Vec<u8>>,
         progress: tokio::sync::watch::Receiver<usize>,
+        /// Ends the reader's pause early.
+        reader_goes_on: Arc<AtomicBool>,
         observation: Option<Arc<std::sync::Mutex<MixTestObservation>>>,
     }
     impl Bus {
@@ -14375,7 +14526,8 @@ mod mix_tests {
         let path =
             crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
         crate::audio::create_native_audio_fifo(&path).unwrap();
-        let (reader, progress) = spawn_fifo_reader_with_stall(path.clone(), None);
+        let (reader, progress) =
+            spawn_fifo_reader_with_stall(path.clone(), None, Default::default());
         let session = attach_prepared_with(
             Some(InitialAudioSource {
                 source: InitialInput::Owned { producer, count },
@@ -14393,6 +14545,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         }
     }
@@ -14436,7 +14589,9 @@ mod mix_tests {
         let path =
             crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
         crate::audio::create_native_audio_fifo(&path).unwrap();
-        let (reader, progress) = spawn_fifo_reader_with_stall(path.clone(), reader_stall);
+        let reader_goes_on = Arc::new(AtomicBool::new(false));
+        let (reader, progress) =
+            spawn_fifo_reader_with_stall(path.clone(), reader_stall, reader_goes_on.clone());
         let fixture_gate = observation
             .as_ref()
             .and_then(|observation| observation.lock().unwrap().fixture_gate.clone());
@@ -14464,6 +14619,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on,
             observation,
         }
     }
@@ -14819,6 +14975,51 @@ mod mix_tests {
             assert!(
                 after >= 24_000 - tolerance,
                 "the microphone is back: {after}"
+            );
+        }
+    }
+
+    /// W424: this computer stops the whole backend for 2.5 s, and that much
+    /// sound is missing. A muted microphone misses none of it, and one that is
+    /// unmuted meanwhile misses only what came after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pause_costs_a_microphone_only_what_it_was_not_muted_for() {
+        const PAUSE_AT: usize = 72_000;
+        const BACK: usize = PAUSE_AT + 120_000;
+        // 400 ms.
+        const TOLERANCE: usize = 19_200;
+        for (muted, unmutes) in [(false, false), (true, false), (true, true)] {
+            let epoch = Instant::now() + Duration::from_millis(100);
+            let mut microphone = signal_packets(epoch, 0, PAUSE_AT, 480, |_| (0.2, 0.2));
+            microphone.extend(signal_packets(epoch, BACK, 480_000, 480, |_| (0.2, 0.2)));
+            let settings = |muted| AudioProcessingSettings {
+                muted,
+                ..AudioProcessingSettings::default()
+            };
+            let options = SessionAudioOptions::default();
+            let bus = start_bus(epoch, Some(microphone), settings(muted), options).await;
+            bus.session.handle.shared.lock().unwrap().bus_pause_fixture =
+                Some((PAUSE_AT as u64, Duration::from_millis(2_500)));
+            let heard_from = if unmutes {
+                bus.wait_for_frames(PAUSE_AT).await;
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                bus.session.update_processing_settings(settings(false));
+                sample_at(epoch, Instant::now())
+            } else {
+                PAUSE_AT
+            };
+            bus.wait_for_frames(BACK + 48_000).await;
+            let shared = bus.session.handle.shared.clone();
+            let missing = shared.lock().unwrap().missing_sound.frames as usize;
+            bus.finish();
+            if muted && !unmutes {
+                assert_eq!(missing, 0, "it was silent anyway");
+                continue;
+            }
+            let expected = BACK.saturating_sub(heard_from);
+            assert!(
+                missing.abs_diff(expected) < TOLERANCE,
+                "{missing} missing, {expected} expected, unmuted at {heard_from}"
             );
         }
     }
@@ -15374,7 +15575,7 @@ mod mix_tests {
     /// each gap was, then when it has doubled, and at the end what the take
     /// ended with.
     #[test]
-    fn missing_sound_is_said_once_it_adds_up_and_again_when_it_doubles() {
+    fn missing_sound_is_said_once_it_adds_up_when_it_doubles_and_at_the_end() {
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
         let mut missing = MissingSound::default();
@@ -15389,9 +15590,31 @@ mod mix_tests {
         assert_eq!(now_missing(4_000, at(31), false), Some(4_000));
         assert_eq!(now_missing(9_000, at(40), false), None, "too soon");
         assert_eq!(now_missing(9_000, at(46), false), Some(9_000));
-        assert_eq!(now_missing(9_900, at(50), true), None, "no news");
-        assert_eq!(now_missing(12_000, at(50), true), Some(12_000));
+        // W424: the end says the whole amount, however little was added.
+        assert_eq!(now_missing(9_900, at(50), true), Some(9_900));
         assert_eq!(MissingSound::default().claim(t0, true), None);
+        let mut little = MissingSound {
+            frames: 990 * 48,
+            ..MissingSound::default()
+        };
+        assert_eq!(little.claim(t0, true), None, "not news at the end either");
+    }
+
+    /// W424: what a source loses while it is muted was silent anyway.
+    #[test]
+    fn sound_lost_while_muted_is_not_missing() {
+        let of = |microphone, system| PerSource { microphone, system };
+        let mut missing = MissingSound::default();
+        missing.note(of(0, 0), || unreachable!("nothing was lost"));
+        missing.note(of(48_000, 0), || (false, false));
+        assert_eq!(missing.frames, 48_000);
+        missing.note(of(480_000, 24_000), || (true, false));
+        assert_eq!(missing.frames, 48_000, "the microphone was muted");
+        missing.note(of(480_000, 24_000), || unreachable!("nothing new"));
+        missing.note(of(528_000, 480_000), || (false, true));
+        assert_eq!(missing.frames, 96_000, "system audio was muted");
+        missing.note(of(528_000, 576_000), || (false, false));
+        assert_eq!(missing.frames, 120_000, "now system audio misses most");
     }
 
     /// W162: a stall that never ends counts while it lasts, and what it costs
@@ -15406,7 +15629,7 @@ mod mix_tests {
         };
         let mut stall = OutputStall::default();
         stall.observe(t0, 480, silence(0));
-        assert_eq!(stall.sound_missing(silence(0)), 0);
+        assert_eq!(stall.sound_missing(silence(0)).most(), 0);
         // The bus did not run for 2 s with a microphone delivering until then.
         stall.note_pause(BusPause::noticed(
             ms(2_000),
@@ -15416,21 +15639,21 @@ mod mix_tests {
             None,
         ));
         stall.observe(t0 + ms(2_000), 96_000, silence(0));
-        assert_eq!(stall.sound_missing(silence(48_000)), 48_000);
+        assert_eq!(stall.sound_missing(silence(48_000)).most(), 48_000);
         // More silence than the pause lasted is not the pause's.
-        assert_eq!(stall.sound_missing(silence(200_000)), 96_000);
+        assert_eq!(stall.sound_missing(silence(200_000)).most(), 96_000);
         assert!(
             stall
                 .observe(t0 + ms(2_100), 480, silence(96_000))
                 .is_some()
         );
-        assert_eq!(stall.sound_missing(silence(96_000)), 96_000);
+        assert_eq!(stall.sound_missing(silence(96_000)).most(), 96_000);
         // A later loss adds to it, a later silence of the microphone does not.
         let later = BusWritten {
             microphone_silence: 400_000,
             ..lost(480)
         };
-        assert_eq!(stall.sound_missing(later), 96_480);
+        assert_eq!(stall.sound_missing(later).most(), 96_480);
     }
 
     /// W162: each source's loss counts once, and two that miss the same two
@@ -15447,7 +15670,7 @@ mod mix_tests {
             ..lost(960)
         };
         stall.observe(t0, 480, before);
-        assert_eq!(stall.sound_missing(before), 960);
+        assert_eq!(stall.sound_missing(before).most(), 960);
         let now = t0 + ms(2_000);
         stall.note_pause(BusPause::noticed(
             ms(2_000),
@@ -15466,9 +15689,9 @@ mod mix_tests {
             microphone_silence: 48_000 + 96_000,
             system_silence: 96_000,
         };
-        assert_eq!(stall.sound_missing(after), 960 + 96_000);
+        assert_eq!(stall.sound_missing(after).most(), 960 + 96_000);
         stall.observe(t0 + ms(2_100), 480, after);
-        assert_eq!(stall.sound_missing(after), 960 + 96_000);
+        assert_eq!(stall.sound_missing(after).most(), 960 + 96_000);
     }
 
     /// W162: a device whose driver drops packets, or whose clock drifts, loses
@@ -15479,7 +15702,7 @@ mod mix_tests {
         timeline.losses.producer_queue_full = 480_000;
         timeline.losses.discarded_stale = 480_000;
         let written = BusWritten::so_far(&timeline, None, RetiredSystem::default());
-        assert_eq!(OutputStall::default().sound_missing(written), 0);
+        assert_eq!(OutputStall::default().sound_missing(written).most(), 0);
     }
 
     #[test]
@@ -16813,6 +17036,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         };
         let system = bus.session.system_audio();
@@ -17199,6 +17423,7 @@ mod mix_tests {
             ),
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         };
         bus.wait_for_frames(4_800).await;
@@ -18262,10 +18487,10 @@ mod mix_tests {
     fn a_start_too_late_for_all_the_sound_says_what_is_missing() {
         let caught_up = |stall: &mut OutputStall, microphone: &AudioTimeline, slot: &SourceSlot| {
             let written = BusWritten::so_far(microphone, Some(slot), RetiredSystem::default());
-            let missing = stall.sound_missing(written);
+            let missing = stall.sound_missing(written).most();
             let now = Instant::now();
             let report = stall.observe(now, 480, written).expect("a report");
-            assert_eq!(stall.sound_missing(written), missing);
+            assert_eq!(stall.sound_missing(written).most(), missing);
             (report, missing)
         };
         for (late_ms, least_lost) in [(2_500, 23_520), (4_000, 95_000)] {
@@ -18536,37 +18761,51 @@ mod mix_tests {
         }
     }
 
-    /// The output takes nothing for 350 ms, less than the mix keeps sound for it:
-    /// every file has every sample in its place. The queue holds a second past
-    /// the cursor, and the delay of these tests takes half of it: a mix that is
-    /// further behind than the rest loses the newest sound on macOS and Windows,
-    /// as it should.
+    /// The output takes nothing until the mix is 300 ms behind, less than it
+    /// keeps sound for: every file has every sample in its place. The queue holds
+    /// a second past the cursor, and the delay of these tests takes half of it: a
+    /// mix that is further behind than the rest loses the newest sound on macOS
+    /// and Windows, as it should.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_short_pause_of_the_output_loses_no_sound() {
         const PAUSES_AT: usize = 72_000;
         const END: usize = PAUSES_AT + 96_000;
+        const BEHIND: usize = 14_400;
         const ROOM: usize = MAX_BUFFERED_FRAMES as usize - SEPARATE_FILES_DELAY_FRAMES;
         for attempt in 1..=5 {
-            let pause = (PAUSES_AT, Duration::from_millis(350));
+            // The mix's own place ends the pause, not a time: a hosted Mac made
+            // half a second of a 350 ms sleep. The reader's place says too much,
+            // since a Mac's pipe takes another 170 ms from the mix.
+            let pause = (PAUSES_AT, Duration::from_secs(20));
             let run = SeparateFilesBus::start(480, pause).await;
-            // How far behind the mix was for certain, and how far it can have
-            // been between two looks.
+            // How far behind the mix was for certain in the pause, and how far it
+            // can have been between two looks.
             let (mut behind, mut at_most, mut before) = (0, 0, 0);
             loop {
-                let written = *run.bus.progress.borrow();
+                let read = *run.bus.progress.borrow();
                 let due = sample_at(run.epoch, Instant::now().max(run.epoch));
                 let due = due.saturating_sub(SEPARATE_FILES_DELAY_FRAMES);
-                behind = due.saturating_sub(written).max(behind);
+                let mixed = run.bus.session.status().sample_cursor as usize;
                 at_most = due.saturating_sub(before).max(at_most);
-                before = written;
-                if written >= END {
+                before = mixed;
+                if read >= PAUSES_AT && behind < BEHIND {
+                    behind = due.saturating_sub(mixed);
+                    if behind >= BEHIND {
+                        run.bus.reader_goes_on.store(true, Ordering::Release);
+                    }
+                }
+                if read >= END {
                     break;
                 }
-                assert!(due < 480_000, "only {written} written");
+                assert!(due < 480_000, "only {read} read, {behind} behind");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let files = run.stop_at(Instant::now());
-            if behind < 14_400 || (OUTPUT_BACKLOG_FRAMES == 0 && at_most >= ROOM) {
+            assert!(
+                behind >= BEHIND,
+                "the pause ended by itself, {behind} behind"
+            );
+            if OUTPUT_BACKLOG_FRAMES == 0 && at_most >= ROOM {
                 println!("attempt {attempt} shows nothing: {behind} to {at_most} behind");
                 continue;
             }
@@ -19101,6 +19340,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         };
         bus.wait_for_frames(4_800).await;

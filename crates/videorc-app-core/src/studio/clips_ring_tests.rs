@@ -701,3 +701,37 @@ fn the_output_page_reads_the_switch_the_wait_and_the_ring() {
         clips::copy::OFF
     );
 }
+
+/// Issue #3626: a ring that waits for its background picture isn't starting,
+/// so a scene change goes through at once; the waits are no failed starts, end
+/// after ten seconds, and stop with the switch.
+#[test]
+fn a_ring_without_its_background_steps_back_and_asks_again() {
+    let mut ring = armed();
+    for _ in 0..BACKGROUND_WAITS {
+        assert!(ring.may_wait_for_background());
+        assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
+        assert_eq!(
+            ring.start_answered(StartOutcome::NoBackgroundYet, &no_camera(), None),
+            vec![ClipsCommand::Schedule(BACKGROUND_RETRY)]
+        );
+        assert!(!ring.start_in_flight());
+    }
+    assert!(!ring.may_wait_for_background());
+    assert_eq!(BACKGROUND_RETRY * BACKGROUND_WAITS, Duration::from_secs(10));
+    ring.set_enabled(false);
+    assert_eq!(ring.pass(&facts()), None);
+}
+
+/// A ring that makes way for a Record again and again never counts as failed.
+#[test]
+fn making_way_for_a_record_is_no_failed_start() {
+    let mut ring = armed();
+    for _ in 0..10 {
+        assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
+        assert_eq!(
+            ring.start_answered(StartOutcome::MadeWay, &no_camera(), None),
+            vec![ClipsCommand::Schedule(PASS_DELAY)]
+        );
+    }
+}

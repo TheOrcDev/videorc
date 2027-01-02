@@ -2411,6 +2411,7 @@ mod tests {
         };
         let state = PerformanceCheckState {
             last_run_not_recorded: None,
+            owed: None,
             running: false,
             result: Some(result.clone()),
             stale: false,
@@ -2425,6 +2426,7 @@ mod tests {
         assert_eq!(decoded.result, Some(result));
         let idle = serde_json::to_string(&PerformanceCheckState {
             last_run_not_recorded: None,
+            owed: None,
             running: true,
             result: None,
             stale: false,

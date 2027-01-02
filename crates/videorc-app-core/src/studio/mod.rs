@@ -123,6 +123,7 @@ pub mod local_storage_import;
 pub mod models;
 pub mod moderation;
 pub mod output_quality;
+pub mod owed_check;
 pub mod performance_check;
 mod platform_lifecycle;
 mod platforms;
@@ -1101,6 +1102,7 @@ struct Inner {
     banners_revision: u64,
     /// The Output page's performance check.
     performance: performance_check::PerformanceView,
+    owed_check: owed_check::OwedCheck,
     /// S1.6b part 4c-2: the vertical stream's live sends.
     vertical_leg: vertical_leg::VerticalLeg,
     /// The backend was last told that the camera is off.
@@ -1676,6 +1678,7 @@ impl<B: StudioBackend> Studio<B> {
             scene_edit_mode: false,
             banners_revision: 0,
             performance: Default::default(),
+            owed_check: Default::default(),
             vertical_leg: vertical_leg::VerticalLeg::default(),
             ready_cameras_off: false,
         };
@@ -3515,6 +3518,13 @@ impl<B: StudioBackend> Studio<B> {
                     }
                     params.requested_at_ms = Some(requested_at_ms);
                     params.scene = scene;
+                    // Issue #3626: never the empty scene of a backend that
+                    // just started. The backend builds it from these sources.
+                    if clips::drop_scene_without_sources(&mut params) {
+                        self.config.logger.warn(
+                            "[session-start] the committed scene still has no source; starting with the selected ones, without the background",
+                        );
+                    }
                     // The session's sources serve both streams.
                     if let Some(leg) = &simulcast {
                         inner.add_vertical_cameras(&mut params.sources, &params.layout, leg);

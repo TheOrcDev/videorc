@@ -53,6 +53,17 @@ type StartFailedRow = FinalizationRow & {
   sessionLogCount?: number
 }
 
+/**
+ * How much sound a take ended without (W424). Rounded as the engine's notice
+ * says it (`sound_missing_words`), so the two agree.
+ */
+export function soundMissingLine(session: { soundMissingMs?: number }): string | null {
+  if (session.soundMissingMs == null) return null
+  const seconds = Math.max(1, Math.round(session.soundMissingMs / 1000))
+  const sound = seconds === 1 ? '1 second of sound is' : `${seconds} seconds of sound are`
+  return `About ${sound} missing, because your computer was too busy.`
+}
+
 /** A failed row with no file and some logs: its logs say whether Record was
  * refused before anything was written. */
 export function mayBeStartFailed(session: StartFailedRow): boolean {

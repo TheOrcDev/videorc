@@ -220,7 +220,8 @@ pub fn should_run(state: Option<&PerformanceCheckState>) -> bool {
 
 /// `firstRunSetupStartsPerformanceCheck`: first-run setup (not a replay of it
 /// from Settings) starts the check as it opens, behind the setup card, when
-/// no take is running and [`should_run`] says so.
+/// no take is running and [`should_run`] says so. One that setup never got to
+/// start is [`super::owed_check`]'s.
 pub fn first_run_starts(
     first_run: bool,
     session_active: bool,
@@ -645,6 +646,16 @@ impl<B: StudioBackend> Studio<B> {
         &self,
         params: PerformanceCheckRunParams,
     ) -> Result<(), String> {
+        self.start_performance_check(params, false).await
+    }
+
+    /// `by_itself`: nobody asked for this one, so whatever the streamer began
+    /// while the ring stopped goes first.
+    pub(super) async fn start_performance_check(
+        &self,
+        params: PerformanceCheckRunParams,
+        by_itself: bool,
+    ) -> Result<(), String> {
         {
             let mut inner = self.lock();
             if inner.performance.hold {
@@ -663,6 +674,11 @@ impl<B: StudioBackend> Studio<B> {
             {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+        }
+        if by_itself && self.lock().streamer_uses_the_studio() {
+            self.lock().performance.hold = false;
+            self.publish();
+            return Err("the Studio is in use".to_string());
         }
         let params = serde_json::to_value(&params).map_err(|error| error.to_string())?;
         match self.backend.performance_request(RUN_METHOD, params).await {

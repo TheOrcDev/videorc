@@ -423,6 +423,7 @@ mod tests {
         use videorc_protocol::PerformanceCheckState;
         let state = |running| PerformanceCheckState {
             last_run_not_recorded: None,
+            owed: None,
             running,
             result: None,
             stale: false,

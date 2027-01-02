@@ -84,6 +84,7 @@ import {
   interruptedTakeBadge,
   isFinalizingSession,
   mayBeStartFailed,
+  soundMissingLine,
   startFailedBadge
 } from '@/lib/session-finalization'
 import {
@@ -960,6 +961,7 @@ function LibraryRow({
   const fileStopped = separateFileStopped(session)
   // W135: one the computer couldn't keep up with.
   const endedEarly = separateFileEndedEarly(session)
+  const soundMissing = soundMissingLine(session)
   // A Clean cut copy (plan 119 S14): `cleanCutOfSessionId` names its source.
   const cleanCutMode = (session as CleanCutSession).cleanCutOfSessionId
     ? ((session as CleanCutSession).cleanCutMode ?? 'clean')
@@ -1154,6 +1156,15 @@ function LibraryRow({
             data-separate-file-ended-early=""
           >
             {endedEarly}
+          </div>
+        ) : null}
+        {soundMissing ? (
+          // In the same place, for the same reason (W424).
+          <div
+            className="col-span-full -mt-2 pl-[7.75rem] text-meta text-muted-foreground"
+            data-sound-missing=""
+          >
+            {soundMissing}
           </div>
         ) : null}
       </div>

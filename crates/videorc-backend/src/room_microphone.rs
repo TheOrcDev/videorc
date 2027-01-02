@@ -279,7 +279,7 @@ impl Bridge {
             return Ok(None);
         }
         // The tap refuses a pull whose origin + observedAtUs exceeds 2^53 - 1.
-        let chunk = tap.pull(Instant::now())?;
+        let chunk = tap.pull(Instant::now)?;
         let (origin_us, incarnation) = tap.clock_origin();
         Ok(chunk.map(|chunk| {
             Reply::Frame(Frame {

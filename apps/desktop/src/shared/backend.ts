@@ -2587,6 +2587,8 @@ export interface PerformanceCheckState {
   result?: PerformanceCheckResult
   /** Measured on a different GPU, driver or app version. */
   stale: boolean
+  /** No check ever ran to its end here; `later` while something runs. */
+  owed?: 'now' | 'later'
 }
 
 export interface PerformanceCheckProgress {
@@ -4891,6 +4893,9 @@ export interface SessionListItem {
   /** W135: a take's Screen or Camera file that ended before Stop because the
    * computer couldn't keep up; `durationMs` is where it ended. */
   endedEarly?: SeparateFileEndedEarly
+  /** W424: sound this take lost because the computer was too busy, in ms.
+   * Absent when nothing worth a word is missing. */
+  soundMissingMs?: number
   /** W50: recorded with the camera and the screen both off. Absent on every
    * other row. */
   voiceOnly?: boolean

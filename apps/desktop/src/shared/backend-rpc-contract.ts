@@ -1722,7 +1722,8 @@ const performanceCheckStateSchema = objectSchema({
       rungs: arraySchema(performanceCheckRungSchema, { maxLength: 16 })
     })
   ),
-  stale: booleanSchema
+  stale: booleanSchema,
+  owed: optionalSchema(enumSchema(['now', 'later']))
 }) as RuntimeSchema<PerformanceCheckState>
 
 const performanceCheckProgressSchema = objectSchema({
@@ -3497,6 +3498,8 @@ const sessionSummarySchema = boundedSemanticValue(
       endedEarly: optionalSchema(
         objectSchema({ mainRecordingComplete: booleanSchema }, { allowUnknown: false })
       ),
+      // W424: sound lost because the computer was too busy.
+      soundMissingMs: optionalSchema(nonNegativeInteger),
       // W50: a voice take.
       voiceOnly: optionalSchema(booleanSchema)
     },
