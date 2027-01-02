@@ -13401,9 +13401,10 @@ mod tests {
             panic!("the cover is the switch's picture");
         };
         assert_hidden_still(&picture.frame.bytes);
-        let source = preview_screen_frame_source(&state).await.unwrap();
-        assert_hidden_still(&source.latest_frame_blocking().unwrap().bytes);
-        state.screen_privacy.show();
+        // The next window's picture came meanwhile: held back, not on air.
+        let slot = state.preview_screen.lock().await;
+        let guard = slot.active.as_ref().unwrap().shared.lock().unwrap();
+        assert_hidden_still(&latest_frame_of_generation(&guard, 2).unwrap().bytes);
     }
 
     /// W414: macOS may need its time to stop. No picture counts from Screen
