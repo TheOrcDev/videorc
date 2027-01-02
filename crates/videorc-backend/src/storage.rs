@@ -15139,7 +15139,14 @@ mod tests {
         let database = tidied_with_an_older_text_left(&path);
         let texts = session_texts(&database);
 
-        database.migrate().unwrap();
+        // Steps of their own for the start's stall limit; none without a rebuild.
+        let mut steps = Vec::new();
+        for _ in 0..2 {
+            database
+                .migrate_in_steps(&mut |step| steps.push(step))
+                .unwrap();
+        }
+        assert_eq!(steps, ["library rows", "library file"]);
 
         assert!(is_compacted(&database));
         assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
