@@ -6,10 +6,10 @@
 //! the file again from the rows alone, and a checkpoint puts it in place and
 //! empties the log beside it.
 //!
-//! Only while the library opens, when nobody else waits for it, and only for
-//! so long, so large and so often. Nothing is lost when it stops or fails:
-//! SQLite keeps the old file until the new one is complete, and the notes
-//! stay unwritten.
+//! Only while the library opens, when nobody else waits for it, and within
+//! limits, except for the older clean-up ([`compact`]). Nothing is lost when
+//! it stops or fails: SQLite keeps the old file until the new one is
+//! complete, and the notes stay unwritten.
 
 use std::sync::mpsc;
 
@@ -105,25 +105,14 @@ pub(super) fn compact(
     if owed.is_empty() {
         return Ok(Compacted::NotNeeded);
     }
-    let pages: u64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
-    let page: u64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
-    let size = pages.saturating_mul(page);
-    if size > size_limit {
-        return Ok(Compacted::TooLarge);
+    // The clean-up of stored stream credentials is older than the limits and
+    // keeps its rule: any size, as long as it takes, at every start until it
+    // worked. On a very slow disk it can outlast what a start may take.
+    let older_due = owed.contains(&STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY);
+    if !older_due && let Some(left) = held_back(conn, path, size_limit)? {
+        return Ok(left);
     }
-    let space = crate::noise_cleanup::available_space;
-    if !has_room(
-        size,
-        path.parent().and_then(space),
-        space(&sqlite_temporary_folder()),
-    ) {
-        return Ok(Compacted::NoSpace);
-    }
-    let tries: u32 = setting_json(conn, TRIES_SETTING_KEY)?.unwrap_or(0);
-    if tries >= TRIES {
-        return Ok(Compacted::GivenUp);
-    }
-    write_setting(conn, TRIES_SETTING_KEY, &(tries + 1).to_string())?;
+    let time_limit = if older_due { Duration::MAX } else { time_limit };
 
     step_ended("library rows");
     let rebuilt = vacuum(conn, time_limit);
@@ -153,6 +142,30 @@ pub(super) fn compact(
     )?;
     notes.commit()?;
     Ok(Compacted::Done)
+}
+
+/// What speaks against a try now. Counts the try when nothing does.
+fn held_back(conn: &Connection, path: &Path, size_limit: u64) -> Result<Option<Compacted>> {
+    let pages: u64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    let page: u64 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
+    let size = pages.saturating_mul(page);
+    if size > size_limit {
+        return Ok(Some(Compacted::TooLarge));
+    }
+    let space = crate::noise_cleanup::available_space;
+    if !has_room(
+        size,
+        path.parent().and_then(space),
+        space(&sqlite_temporary_folder()),
+    ) {
+        return Ok(Some(Compacted::NoSpace));
+    }
+    let tries: u32 = setting_json(conn, TRIES_SETTING_KEY)?.unwrap_or(0);
+    if tries >= TRIES {
+        return Ok(Some(Compacted::GivenUp));
+    }
+    write_setting(conn, TRIES_SETTING_KEY, &(tries + 1).to_string())?;
+    Ok(None)
 }
 
 /// The notes a rebuild would write. A clean-up that has not finished is not

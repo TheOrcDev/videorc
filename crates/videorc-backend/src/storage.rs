@@ -15304,6 +15304,35 @@ mod tests {
         assert!(!is_compacted(&database));
     }
 
+    /// The older clean-up is not held back by any limit of the newer one.
+    #[test]
+    fn the_credentials_rebuild_has_no_limits() {
+        let directory = TestTempDir::new("library-older-rule");
+        let path = directory.join("videorc.sqlite3");
+        let database = tidied_with_an_older_text_left(&path);
+        let conn = database.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO app_settings (key, value_json, updated_at)
+             VALUES ('library_rebuild_tries', '3', 'now');",
+        )
+        .unwrap();
+        // Only the texts are due.
+        assert_eq!(rebuild(&conn, u64::MAX, LONG), Compacted::GivenUp);
+        assert_eq!(rebuild(&conn, 4096, LONG), Compacted::TooLarge);
+
+        // The credentials' rows are clean, their rebuild is due.
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = ?1",
+            params![STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY],
+        )
+        .unwrap();
+        assert_eq!(rebuild(&conn, 4096, Duration::ZERO), Compacted::Done);
+        drop(conn);
+        assert!(setting_text(&database, STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY).is_some());
+        assert!(is_compacted(&database));
+        assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
+    }
+
     /// Only the test file leaves the cache, not the machine's.
     #[cfg(target_os = "linux")]
     fn forget_cached(path: &Path) {
