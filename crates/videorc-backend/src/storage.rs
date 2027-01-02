@@ -5476,6 +5476,7 @@ impl Database {
         code: &str,
         message: &str,
     ) -> HealthEvent {
+        let message = &crate::state::redact_stream_urls(message);
         HealthEvent {
             id: Uuid::new_v4().to_string(),
             session_id: session_id.map(str::to_string),
@@ -5525,6 +5526,7 @@ impl Database {
         message: &str,
         source_id: Option<&str>,
     ) -> Result<SessionLogEntry> {
+        let message = &crate::state::redact_stream_urls(message);
         let permission_pane = permission_pane_for_log(code, message);
         let entry = SessionLogEntry {
             id: Uuid::new_v4().to_string(),
@@ -15724,6 +15726,50 @@ mod tests {
             session.session_logs[0].source_id.as_deref(),
             Some("screen:avfoundation:1")
         );
+    }
+
+    #[test]
+    fn saved_texts_keep_short_addresses() {
+        let database = test_database();
+        database
+            .create_session(&sample_session("session-1"))
+            .unwrap();
+        for (address, short) in [
+            ("rtmp://h.test/live/canary/more", "rtmp://h.test/live/••••"),
+            (
+                "RTMP://h.test/live/canary?sign=a/b",
+                "rtmp://h.test/live/••••?••••",
+            ),
+            ("rtmps://h.test?canary", "rtmps://h.test?••••"),
+            (
+                "srt://h.test:9000?streamid=canary",
+                "srt://h.test:9000?••••",
+            ),
+        ] {
+            let text = format!("Error opening {address}: refused");
+            let short = format!("Error opening {short}: refused");
+            let event = database
+                .add_health_event(
+                    Some("session-1"),
+                    HealthLevel::Warn,
+                    "ffmpeg-warning",
+                    &text,
+                )
+                .unwrap();
+            let entry = database
+                .add_session_log(
+                    "session-1",
+                    HealthLevel::Warn,
+                    "ffmpeg-warning",
+                    &text,
+                    None,
+                )
+                .unwrap();
+            assert_eq!((&event.message, &entry.message), (&short, &short));
+        }
+        let saved = serde_json::to_string(&database.list_sessions(1).unwrap()).unwrap();
+        assert!(saved.contains("rtmp://h.test/live/••••"));
+        assert!(!saved.contains("canary"));
     }
 
     #[test]
