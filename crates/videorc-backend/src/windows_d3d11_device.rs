@@ -40,11 +40,31 @@ impl fmt::Display for DxgiAdapterLuid {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WindowsDxgiOutputSelection {
     pub(crate) screen: WindowsScreenId,
+    /// The adapter the media device runs on: the monitor's own, unless its
+    /// encoder can't start ([`Self::on_adapter`]).
     pub(crate) adapter_luid: DxgiAdapterLuid,
+    /// The adapter that drives the monitor.
+    pub(crate) monitor_adapter_luid: DxgiAdapterLuid,
+    /// The monitor's output on `monitor_adapter_luid`.
     pub(crate) output_index: u32,
 }
 
 impl WindowsDxgiOutputSelection {
+    /// The same monitor with the media device on `adapter_luid` (#3619).
+    pub(crate) const fn on_adapter(self, adapter_luid: DxgiAdapterLuid) -> Self {
+        Self {
+            adapter_luid,
+            ..self
+        }
+    }
+
+    /// The media device runs on another adapter than the one that drives the
+    /// monitor. Desktop Duplication needs the monitor's own; Windows Graphics
+    /// Capture reads it from any.
+    pub(crate) const fn crosses_adapters(&self) -> bool {
+        self.adapter_luid.as_u64() != self.monitor_adapter_luid.as_u64()
+    }
+
     /// The chosen monitor's output right now.
     #[cfg(all(target_os = "windows", not(test)))]
     pub(crate) fn resolve(screen_id: &str) -> Result<Self, WindowsD3d11Error> {
@@ -55,6 +75,7 @@ impl WindowsDxgiOutputSelection {
         Ok(Self {
             screen,
             adapter_luid: DxgiAdapterLuid::from_u64(display.adapter_luid),
+            monitor_adapter_luid: DxgiAdapterLuid::from_u64(display.adapter_luid),
             output_index: display.output_index,
         })
     }
@@ -78,6 +99,7 @@ impl WindowsDxgiOutputSelection {
         Ok(Self {
             screen,
             adapter_luid: DxgiAdapterLuid::from_u64(adapter_luid),
+            monitor_adapter_luid: DxgiAdapterLuid::from_u64(adapter_luid),
             output_index,
         })
     }
@@ -2338,6 +2360,11 @@ mod runtime {
                         WindowsD3d11ErrorCode::SoftwareAdapter,
                         format!("DXGI adapter {adapter_luid} is software-only"),
                     ));
+                }
+                if selection.crosses_adapters() {
+                    // The monitor hangs on another adapter; the capture finds
+                    // it there when it opens.
+                    return Ok(adapter);
                 }
                 // The adapter must still have the output. Which monitor is on
                 // it is asked again when the capture opens.
@@ -6470,7 +6497,7 @@ mod runtime {
                         next_sequence,
                     } => {
                         let timestamp = capture
-                            .copy_latest_into(device, destination)
+                            .copy_latest_into(device, destination, timeout_ms)
                             .map_err(map_capture_error)?;
                         let Some(timestamp) = timestamp else {
                             return Ok(None);

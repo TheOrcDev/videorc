@@ -2520,14 +2520,16 @@ impl WindowsD3d11RecoveryPhase {
     fn complete(
         &mut self,
         failed_generation: u64,
+        first_try_generation: u64,
         recovered_generation: u64,
     ) -> Result<(), String> {
-        if recovered_generation != failed_generation.saturating_add(1) {
+        if let Err(error) = crate::windows_d3d11_session::recovered_generation_follows(
+            failed_generation,
+            first_try_generation,
+            recovered_generation,
+        ) {
             *self = Self::Terminal;
-            return Err(format!(
-                "D3D11 recovery expected generation {}, received {recovered_generation}",
-                failed_generation.saturating_add(1)
-            ));
+            return Err(error);
         }
         match *self {
             Self::Recovering {
@@ -24803,14 +24805,18 @@ async fn recover_windows_d3d11_session(
             ));
         }
     };
-    let recovered_generation = pump.snapshot().generation;
-    if recovered_generation != failed_generation.saturating_add(1) {
+    let (first_try_generation, recovered_generation) = {
+        let snapshot = pump.snapshot();
+        (snapshot.first_try_generation, snapshot.generation)
+    };
+    if let Err(error) = crate::windows_d3d11_session::recovered_generation_follows(
+        failed_generation,
+        first_try_generation,
+        recovered_generation,
+    ) {
         drop(pump);
         fail_windows_d3d11_recovery(state, session_id).await;
-        return Err(format!(
-            "D3D11 recovery expected generation {}, received {recovered_generation}",
-            failed_generation.saturating_add(1)
-        ));
+        return Err(error);
     }
     let startup_fallback = match validate_windows_d3d11_startup_evidence(
         recovery.mode,
@@ -24918,7 +24924,11 @@ async fn recover_windows_d3d11_session(
                 .as_mut()
                 .expect("recovery context was validated before restart")
                 .phase
-                .complete(failed_generation, recovered_generation)?;
+                .complete(
+                    failed_generation,
+                    first_try_generation,
+                    recovered_generation,
+                )?;
             active.windows_d3d11_media = pump.take();
             Ok(std::mem::replace(
                 &mut active.windows_d3d11_preview_compositor_suspension,
@@ -54610,7 +54620,7 @@ mod tests {
                 failed_generation: 7
             }
         );
-        phase.complete(7, 8).unwrap();
+        phase.complete(7, 8, 8).unwrap();
         assert_eq!(
             phase,
             WindowsD3d11RecoveryPhase::Recovered { generation: 8 }
@@ -54629,7 +54639,7 @@ mod tests {
         assert_eq!(phase, WindowsD3d11RecoveryPhase::Armed { generation: 12 });
 
         phase.begin(12).unwrap();
-        let skipped = phase.complete(12, 14).unwrap_err();
+        let skipped = phase.complete(12, 14, 14).unwrap_err();
         assert!(skipped.contains("expected generation 13"), "{skipped}");
         assert_eq!(phase, WindowsD3d11RecoveryPhase::Terminal);
 
