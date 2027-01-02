@@ -1,4 +1,6 @@
 use std::fmt;
+#[cfg(any(target_os = "windows", test))]
+use std::time::Duration;
 
 use crate::windows_d3d11_device::{DxgiAdapterLuid, WindowsDxgiOutputSelection};
 
@@ -1342,6 +1344,35 @@ impl FrameArrivals {
     }
 }
 
+/// How soon a waiting capture asks Desktop Duplication again.
+#[cfg(any(target_os = "windows", test))]
+const ASK_AGAIN_AFTER: Duration = Duration::from_micros(500);
+
+/// Asks for a picture until there is an answer or `wait` is over; `ask` says
+/// `None` while there is no picture yet, and must not wait itself. A wait
+/// inside `AcquireNextFrame` holds the device's multithread lock all along,
+/// and the compose and the encoder, which share the device, then wait with
+/// it: on a screen with nothing new, three composes in ten began up to 4.9 ms
+/// late. Between two asks the lock is free.
+#[cfg(any(target_os = "windows", test))]
+fn ask_for_a_picture<T>(
+    wait: Duration,
+    mut ask: impl FnMut() -> Option<T>,
+    waited: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> Option<T> {
+    loop {
+        // Read before the ask, so the last one is made when the wait is over.
+        let left = wait.saturating_sub(waited());
+        let answer = ask();
+        if answer.is_some() || left.is_zero() {
+            return answer;
+        }
+        // The ask may have taken a while itself.
+        pause(wait.saturating_sub(waited()).min(ASK_AGAIN_AFTER));
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod runtime {
     use super::*;
@@ -1349,6 +1380,7 @@ mod runtime {
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
 
     use crate::windows_d3d11_device::WindowsD3d11Device;
     use crate::windows_displays::{CaptureHold, OpenedBy, ScreenLookupError, ScreenWatch};
@@ -1740,19 +1772,30 @@ mod runtime {
             }
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            // SAFETY: output pointers are initialized and valid for this call.
-            match unsafe {
-                self.duplication
-                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
-            } {
-                Ok(()) => {}
-                Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+            let asked_at = Instant::now();
+            let acquired = super::ask_for_a_picture(
+                Duration::from_millis(u64::from(timeout_ms)),
+                // SAFETY: output pointers are initialized and valid for this
+                // call.
+                || match unsafe {
+                    self.duplication
+                        .AcquireNextFrame(0, &mut frame_info, &mut resource)
+                } {
+                    Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
+                    answer => Some(answer),
+                },
+                || asked_at.elapsed(),
+                std::thread::sleep,
+            );
+            match acquired {
+                Some(Ok(())) => {}
+                None => {
                     self.diagnostics.acquisition_timeouts =
                         self.diagnostics.acquisition_timeouts.saturating_add(1);
                     // No picture: a pulled monitor sends none, so ask anyway.
                     return on_the_chosen_monitor(self.watch.hold()).map(|()| None);
                 }
-                Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
+                Some(Err(error)) if error.code() == DXGI_ERROR_ACCESS_LOST => {
                     self.diagnostics.access_lost_events =
                         self.diagnostics.access_lost_events.saturating_add(1);
                     on_the_chosen_monitor(self.watch.hold())?;
@@ -1761,7 +1804,7 @@ mod runtime {
                         format!("Desktop Duplication access was lost: {error}"),
                     ));
                 }
-                Err(error)
+                Some(Err(error))
                     if error.code() == DXGI_ERROR_DEVICE_REMOVED
                         || error.code() == DXGI_ERROR_DEVICE_RESET =>
                 {
@@ -1772,7 +1815,7 @@ mod runtime {
                         format!("D3D11 device was removed during capture: {error}"),
                     ));
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     return Err(WindowsD3d11CaptureError::new(
                         WindowsD3d11CaptureFallbackReason::DesktopDuplicationUnavailable,
                         format!("AcquireNextFrame failed: {error}"),
@@ -2485,6 +2528,70 @@ pub(crate) use runtime::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `ask_for_a_picture` did with `wait` when a picture arrives after
+    /// `arrives`: its answer, and when it asked.
+    fn asked(wait: Duration, arrives: Duration) -> (Option<Duration>, Vec<Duration>) {
+        asked_slowly(wait, arrives, Duration::ZERO)
+    }
+
+    /// As [`asked`], when each ask itself takes `ask_takes`.
+    fn asked_slowly(
+        wait: Duration,
+        arrives: Duration,
+        ask_takes: Duration,
+    ) -> (Option<Duration>, Vec<Duration>) {
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let mut asks = Vec::new();
+        let answer = ask_for_a_picture(
+            wait,
+            || {
+                let asked_at = clock.get();
+                asks.push(asked_at);
+                clock.set(asked_at + ask_takes);
+                (asked_at >= arrives).then_some(asked_at)
+            },
+            || clock.get(),
+            |pause| clock.set(clock.get() + pause),
+        );
+        (answer, asks)
+    }
+
+    /// The wait is made of pauses between asks, when nothing holds the
+    /// device's lock, and a picture is taken within one pause of arriving.
+    #[test]
+    fn windows_d3d11_capture_waits_between_asks_and_takes_a_late_picture() {
+        let wait = Duration::from_millis(4);
+        for arrives_us in (0..=4_000).step_by(125) {
+            let arrives = Duration::from_micros(arrives_us);
+            let (answer, asks) = asked(wait, arrives);
+            let taken = answer.expect("a picture inside the wait is taken");
+            assert!(taken - arrives < ASK_AGAIN_AFTER, "{arrives:?}: {taken:?}");
+            assert_eq!(asks.last(), Some(&taken), "no ask after the answer");
+        }
+        assert_eq!(asked(wait, Duration::ZERO).1, [Duration::ZERO]);
+    }
+
+    #[test]
+    fn windows_d3d11_capture_gives_up_when_the_wait_is_over() {
+        let wait = Duration::from_micros(4_200);
+        let (answer, asks) = asked(wait, Duration::MAX);
+        assert_eq!(answer, None);
+        assert_eq!(asks.last(), Some(&wait), "one last ask as the wait ends");
+        assert_eq!(asks.len(), 10);
+        assert_eq!(asked(Duration::ZERO, Duration::MAX).1, [Duration::ZERO]);
+
+        // A slow ask, as when another thread has the device, counts as wait:
+        // after one that ends past the wait, the last comes at once.
+        for ask_takes_us in (50..=1_000).step_by(50) {
+            let ask_takes = Duration::from_micros(ask_takes_us);
+            let (_, asks) = asked_slowly(wait, Duration::MAX, ask_takes);
+            let [.., before, last] = asks[..] else {
+                panic!("one ask only: {asks:?}");
+            };
+            assert_eq!(last, wait.max(before + ask_takes), "{ask_takes:?}");
+        }
+    }
 
     fn adapter() -> DxgiAdapterLuid {
         DxgiAdapterLuid::from_u64(0x3f1)

@@ -9,7 +9,8 @@ pub(crate) const WINDOWS_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_D3D11_MEDIA";
 pub(crate) const WINDOWS_REQUIRE_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA";
 // How long the capture owner may wait for a picture. It waits on its own
 // thread and the pump takes the answer on its next tick, so this never spends
-// the pump's deadline. With no wait, a request made within about a millisecond
+// the pump's deadline; it waits between short asks, so the device stays free
+// for the compose meanwhile (`ask_for_a_picture`). With no wait, a request made within about a millisecond
 // before the display's refresh finds nothing and the next one finds two
 // pictures: a 60 fps take that starts in that phase stays there and shows
 // every second picture (#3615, measured on a GTX 1650 SUPER). It stays well

@@ -319,10 +319,10 @@ fn map_order(pending: [Option<(u64, bool)>; STAGING_TEXTURES]) -> Vec<usize> {
 }
 
 /// How early a frame may be composed and still take the next copy. More than
-/// a compose's wobble: it waits up to 4 ms for the capture thread
-/// (`WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS`), and the frame after a late one
-/// comes that much sooner. Less than half the 16.7 ms between 60 fps frames,
-/// so a frame never takes the next one's copy.
+/// a compose's wobble: a busy computer can start one a few milliseconds
+/// late, and the frame after a late one comes that much sooner. Less than
+/// half the 16.7 ms between 60 fps frames, so a frame never takes the next
+/// one's copy.
 const COPY_EARLY: Duration = Duration::from_millis(6);
 
 /// When composed frames are copied: on a schedule of the Preview's rate, not
