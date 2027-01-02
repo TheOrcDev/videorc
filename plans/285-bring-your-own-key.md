@@ -14,8 +14,10 @@
 - **Asked by** the owner on 2026-12-28 (W282): "lets plan out BYOK for
   Videorc".
 - **State**: what can be built without the companies' test keys is on `main` since
-  2026-12-29 and has been part of Videorc since 0.40.6, **switched off**. The hidden
-  switch is `VIDEORC_BYOK=1`; without it nothing of this can be seen or used. Next come
+  2026-12-29 and has been part of Videorc since 0.40.5. Own keys are **switched off**: the
+  hidden switch is `VIDEORC_BYOK=1`, and without it there is no Settings page, no key and
+  no Sidekick on one. Two repairs made on the way work for everybody: the support file
+  hides more kinds of keys (S1), and Linux really removes what it saved (S2). Next come
   the tries with real keys (S0), then captions (S6, S7) and Vercel (S5).
 - **Approved by the owner on 2026-12-28**: how Settings looks (`Q3453`) and
   Sidekick's new instructions (`Q3454`). Wording fixes from tests are covered; a
@@ -31,7 +33,7 @@
   exam.
 - **Reviewed** twice on 2026-12-28 by a second model, before and after the owner's answers; every finding was checked against the code and folded in.
 
-### Built so far (all on `main`, all switched off)
+### Built so far (all on `main`; own keys switched off)
 
 | Slice | What                                                                                          | Where                      |
 | ----- | --------------------------------------------------------------------------------------------- | -------------------------- |
@@ -77,6 +79,12 @@ Measured, so that nobody has to guess again:
       Remove. By hand
 - [x] The support file is told the saved keys themselves, not only their shapes (#3613)
 - [ ] The canary test of S3 over the whole profile folder, logs, support file and a crash
+- [ ] Proof that a key can't get into a log at all: an invented key through every path, the
+      failing ones too. Without that proof, Remove has to clean the log
+- [ ] Replacing or removing a key that Sidekick uses says that Sidekick stops. Today Remove
+      asks without saying so, and Replace doesn't ask
+- [ ] The three failure rows of section 4 that work differently today: too many requests,
+      no answer, and a model that is gone
 - [ ] A streamer who is live only on YouTube is told that Sidekick has no chat to read
 - [ ] The safety limit per day and the usage counter (section 4). Neither is built
 - [ ] The Settings page looked at on macOS and Windows, and with a screen reader
@@ -118,7 +126,8 @@ Where the answers pull against each other:
    is for non-commercial use. A streamer who earns money may need its Pro plan, $20 a
    month, before one key does both.
 6. **"Sidekick" in the first release means reading chat**: questions, drafts, mood,
-   summary, promises and simple warnings. Its other abilities follow in S14.
+   summary and simple warnings. Promises come with speech, because only what the
+   streamer says is a promise. Its other abilities follow in S14.
 7. **"Everyone" can't mean the same abilities for everyone.** "Talking about this",
    free-form voice commands and the watchdog's chat reading need a quick model that only
    decides. Of all these companies only the two gateways offer one.
@@ -334,14 +343,15 @@ goes one step further. That older decision stays for everything else.
 - The backend makes the calls and holds the key in memory only. On macOS and
   Linux the app reads the store and hands the key over the authenticated local
   socket at start and after Save; the backend never sends it back.
-  `ai.keys.status` answers provider, saved or not, when, and the last check. No
-  part of the key, not even the last four characters.
+  `ai.keys.status` answers the company, where the key is kept, when it was saved, and
+  who answers what. A check is an answer of its own (`ai.keys.check`). No part of the
+  key, not even the last four characters.
 - One item per provider. Signing out of Videorc doesn't touch it, nor the consent
   for it. Today a sign-out ends captions and clears the Cloud AI consent; both
   stay so for Videorc's cloud only.
-- **Remove** stops anything using the key, scrubs the log buffer of it, deletes
-  the item, reads the store back to prove it is gone, and wipes the copies in
-  memory. The app then says the key still works at the provider and links to where
+- **Remove** stops anything using the key, deletes the item, reads the store back to
+  prove it is gone, and wipes the copies in memory. It doesn't touch the log, so a key
+  must never get into one. That proof is open. The app then says the key still works at the provider and links to where
   to delete it there. It can't promise anything about old backups of the computer,
   and doesn't.
 - **On Linux, removing is exact since S2.** It unlocks as a read does, answers the
@@ -376,7 +386,7 @@ goes one step further. That older decision stays for everything else.
   plain text. While recording or live, **Get a key** is off and says: "Your
   screen may be on stream. Do this before you go live."
 - Changing or removing a key while it is in use asks first, because captions or
-  Sidekick stop.
+  Sidekick stop. Not built yet: Remove asks without saying that, and Replace doesn't ask.
 
 ## 4. Product
 
@@ -438,6 +448,11 @@ never switches company on its own.
 | Model gone (404)                                                      | Stop                                                                                                              | Falls to that provider's next listed model, once | "OpenAI no longer has this model."                                                 |
 | The company's longest session is near (OpenAI 60 min, Soniox 300 min) | Change to a new stream in a pause; sound waits meanwhile and nothing said is lost, as our cloud stream does today | —                                                | Nothing                                                                            |
 | Videorc's own daily ceiling                                           | —                                                                                                                 | Pauses                                           | "Sidekick reached today's safety limit." Go on today                               |
+
+For Sidekick on a Neon key three of these rows work differently today. Too many requests,
+and a slow or missing answer, show at the first one, and Sidekick tries again after a
+growing wait. When a model is gone, Sidekick waits 5 minutes and then reads the account's
+list again; if the list still names that model, it is taken again.
 
 Neon answers 403 with "model requires a billing address on file" when the account has
 none; the app knows it by that sentence, because there is no code for it, and treats any
@@ -662,8 +677,9 @@ real 30-minute recording each on macOS and Windows.
 Deepgram closes after about 12 s without one. _Done:_ S6's list, against Deepgram's
 stand-in.
 
-**S8. Settings → AI. Built** (#3599, #3607, #3609), except for the usage counter. The two gateways first, then Deepgram, consent per company, the
-usage counter, the failure messages.
+**S8. Settings → AI. Built** (#3599, #3607, #3609), except for the usage counter and three
+rows of the failure table (section 4). The two gateways first, then Deepgram, consent per
+company, the usage counter, the failure messages.
 After a Neon key: the one line about captions. Until S6 and S7 the page says that an own
 key isn't connected to captions yet.
 _Done:_ looked at in dark and light on all three systems, and with a screen reader.
@@ -673,8 +689,8 @@ reviewed on the computer by the second model, read by the owner, and only then p
 _Done:_ the owner's yes, given on 2026-12-28 (`Q3454`: "Yes, use it").
 
 **S10. Sidekick reads chat on an own key. Built for Neon** (#3609); the test of its
-answers is open. Questions, drafts, mood, summary, promises, and the four simple warnings,
-for people without Premium too. Vercel follows with its part of S5. Videorc's cloud keeps
+answers is open. Questions, drafts, mood, summary and the four simple warnings, for people
+without Premium too. No promises: they come with speech, because chat must not invent one. Vercel follows with its part of S5. Videorc's cloud keeps
 its own version, so the two are allowed to differ, and the app says that Sidekick can miss
 more on an own key. **YouTube chat is off** until S11: not one YouTube message goes to the
 AI company, and the Settings page says that Sidekick can't read it. One model at a time,
