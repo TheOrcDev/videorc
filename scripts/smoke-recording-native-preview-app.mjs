@@ -35,6 +35,7 @@ import {
   nativeWindowsScreenCandidates,
   nativeWindowsScreenRecordingActive,
   parseWindowsNativeScreenArgs,
+  startFirstLiveWindowsScreen,
   windowsNativeScreenRecordingArtifactGates
 } from './lib/windows-native-screen-gates.mjs'
 import {
@@ -335,27 +336,25 @@ async function runNativePreviewRecordingSmoke(connection, smoke) {
 async function startPackagedWindowsScreenPreview(ws) {
   const devices = await request(ws, timeoutMs, 'devices.list', { ffmpegPath })
   const candidates = nativeWindowsScreenCandidates(devices?.devices ?? [])
-  const failures = []
   const scenario = visibleScenarios[0]
-  for (const candidate of candidates) {
-    const status = await request(ws, timeoutMs, 'preview.screen.start', {
-      sources: { screenId: candidate.id, testPattern: false },
-      video: {
-        preset: 'custom',
-        width: scenario.width,
-        height: scenario.height,
-        fps: scenario.fps,
-        bitrateKbps: scenario.bitrateKbps
-      },
-      protectedOverlayWindowIds: [],
-      ffmpegPath
-    })
-    if (status?.state === 'live') {
-      return candidate
-    }
-    failures.push(`${candidate.id}: ${status?.state} ${status?.message ?? ''}`)
-    await request(ws, timeoutMs, 'preview.screen.stop')
-  }
+  const { screen, failures } = await startFirstLiveWindowsScreen(candidates, {
+    start: (candidate) =>
+      request(ws, timeoutMs, 'preview.screen.start', {
+        sources: { screenId: candidate.id, testPattern: false },
+        video: {
+          preset: 'custom',
+          width: scenario.width,
+          height: scenario.height,
+          fps: scenario.fps,
+          bitrateKbps: scenario.bitrateKbps
+        },
+        protectedOverlayWindowIds: [],
+        ffmpegPath
+      }),
+    readStatus: () => request(ws, timeoutMs, 'preview.screen.status'),
+    stop: () => request(ws, timeoutMs, 'preview.screen.stop')
+  })
+  if (screen) return screen
   throw new Error(
     `No real Windows screen source could feed packaged preview polling: ${failures.join('; ') || 'no candidates'}`
   )

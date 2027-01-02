@@ -97,12 +97,16 @@ struct Reopen {
     /// `UsbFull`, so a stuck `stopRunning()` never stalls the keeper pass
     /// (G13dw M4b blocker A), or a start of the main camera is ([`room`]).
     pausing: bool,
+    /// It gave way for nothing and comes back.
+    returns: room::Return,
 }
 
 #[derive(Debug)]
 struct BesideCamera {
     slot: PreviewCameraSlot,
     left_scene_at: Instant,
+    /// A scene showed it at the last look ([`room`]).
+    on_air: bool,
     reopen: Reopen,
 }
 
@@ -111,6 +115,7 @@ impl BesideCamera {
         Self {
             slot,
             left_scene_at: Instant::now(),
+            on_air: false,
             reopen,
         }
     }
@@ -158,8 +163,9 @@ struct PoolState {
     scene_handles: Vec<PreviewCameraFrameSource>,
     /// USB ports kept free for a camera going on air ([`room`]).
     held_ports: Vec<UsbBucketKey>,
-    /// The camera that did not start with the ready ones closed either.
-    no_room_helped: Option<String>,
+    /// Cameras that did not start with the ready ones closed either, until no
+    /// scene shows them.
+    no_room_helped: BTreeSet<String>,
     /// [`MAX_BACKGROUND_EFFECTS`]; a test sets its own.
     max_effects: usize,
     #[cfg(test)]
@@ -366,7 +372,7 @@ impl Default for CameraPool {
                 keeper_running: false,
                 scene_handles: Vec::new(),
                 held_ports: Vec::new(),
-                no_room_helped: None,
+                no_room_helped: BTreeSet::new(),
                 max_effects: MAX_BACKGROUND_EFFECTS,
                 #[cfg(test)]
                 aliases: Vec::new(),
@@ -1311,8 +1317,10 @@ async fn keep_once(state: &AppState) {
         return;
     }
     let used = crate::compositor::cameras_in_use(state).await;
+    state.cameras.note_on_air(&used.on_air);
+    state.cameras.forget_no_room_helped(&used.on_air);
     follow_scene_camera(state, &used.all).await;
-    open_and_close(state, &used.all).await;
+    open_and_close(state, &used).await;
     // Of a camera that has closed nothing is kept.
     state.cameras.hand_over(Vec::new());
     state.cameras.hold_cameras(state).await;
@@ -1350,8 +1358,9 @@ async fn follow_scene_camera(state: &AppState, shown: &[String]) {
     state.emit_event("preview.camera.status", status);
 }
 
-async fn open_and_close(state: &AppState, shown: &[String]) {
+async fn open_and_close(state: &AppState, used: &crate::compositor::CamerasInUse) {
     let pool = &state.cameras;
+    let shown = used.all.as_slice();
     // A camera in the list with no entry yet gets one.
     let entries: Vec<(SourceKey, PreviewCameraSlot, bool)> = {
         let mut entries = pool.lock();
@@ -1384,14 +1393,18 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
     let main_is_lent = camera_entry_view(&pool.main()).await.lent_to_talk_show;
     let turns = EffectTurns::now(state, shown).await;
     for (key, camera, is_main) in entries {
-        if pool
-            .lock()
-            .reopen_of(&camera)
-            .is_some_and(|reopen| reopen.pausing)
-        {
-            continue;
-        }
+        // Before the look at the camera: what it says then is at least as new.
+        let (returns, opening) = match pool.lock().reopen_of(&camera) {
+            Some(reopen) if reopen.pausing => continue,
+            Some(reopen) => (reopen.returns, reopen.opening),
+            None => Default::default(),
+        };
+        let returning = returns != room::Return::None;
         let view = camera_entry_view(&camera).await;
+        let has_opened = returns == room::Return::Opens && !opening && !view.busy;
+        if returning && (view.active || has_opened) {
+            pool.end_return(&camera);
+        }
         let on_air = {
             let entries = pool.lock();
             shown.iter().any(|id| entries.same_camera(id, &key.id))
@@ -1429,7 +1442,11 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
                 && !turns.keep_off(&pool.lock(), &key)
                 && !usb_full_paused(current_usb_revision, &view);
             if wanted && !view.busy && !view.unplugged {
-                open(state, &key, &camera);
+                if !pool.lets_one_return_first(state, &key.id, &camera) {
+                    open(state, &key, &camera);
+                }
+            } else if returning && !view.busy {
+                pool.end_return(&camera);
             }
             continue;
         }
@@ -1446,6 +1463,9 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
             )
         };
         if !ready {
+            if returning {
+                pool.end_return(&camera);
+            }
             if on_air || left_scene_at.elapsed() < LEFT_SCENE_GRACE {
                 continue;
             }
@@ -1458,6 +1478,9 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
         }
         let kept_off = turns.keep_off(&pool.lock(), &key);
         if kept_off {
+            if returning {
+                pool.end_return(&camera);
+            }
             // On air it keeps its effect until it leaves the scene.
             if view.busy && !on_air && left_scene_at.elapsed() >= LEFT_SCENE_GRACE {
                 close_ready_camera(state, &camera).await;
@@ -1465,12 +1488,30 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
             continue;
         }
         let wrong_canvas = view.active && !on_air && view.canvas != canvas;
-        if !usb_full_paused(current_usb_revision, &view)
+        let mut paused = usb_full_paused(current_usb_revision, &view);
+        // W422: a scene shows it now, and a camera that is only ready has its
+        // place.
+        if paused
+            && !view.busy
+            && pool.is_among(&used.on_air, &key.id)
+            && pool.room_may_help(state, &key.id, &camera, used).await
+        {
+            paused = false;
+            if let Some(reopen) = pool.lock().reopen_of(&camera) {
+                reopen.retry_at = None;
+            }
+        }
+        if !paused
             && ((!view.busy && !view.unplugged)
                 || wrong_canvas
                 || needs_reopening(&key, is_iphone, &view, current_usb_revision))
         {
-            open(state, &key, &camera);
+            // One on air waits for nobody, and one that is open has its place.
+            if on_air || view.active || !pool.lets_one_return_first(state, &key.id, &camera) {
+                open(state, &key, &camera);
+            }
+        } else if returning && !view.busy {
+            pool.end_return(&camera);
         }
     }
 }
@@ -1676,6 +1717,9 @@ fn open(state: &AppState, key: &SourceKey, camera: &PreviewCameraSlot) {
         reopen.retry_at = Some(now + reopen_backoff(reopen.failures));
         reopen.failures = reopen.failures.saturating_add(1);
         reopen.opening = true;
+        if reopen.returns == room::Return::Waits {
+            reopen.returns = room::Return::Opens;
+        }
         PreviewCameraStartParams {
             sources: SourceSelection {
                 cameras: Vec::new(),
@@ -2631,7 +2675,7 @@ mod tests {
             entries.canvas = Some((video(), "ffmpeg".to_string()));
         }
         for _ in 0..200 {
-            open_and_close(&state, &[]).await;
+            open_and_close(&state, &Default::default()).await;
             tokio::time::sleep(Duration::from_millis(1)).await;
             if !state.cameras.lock().main_reopen.opening {
                 break;
@@ -2640,7 +2684,7 @@ mod tests {
         let main = camera_entry_view(&state.cameras.main()).await;
         assert_eq!(main.status.state, PreviewCameraState::DeviceMissing);
         for _ in 0..20 {
-            open_and_close(&state, &[]).await;
+            open_and_close(&state, &Default::default()).await;
         }
         let entries = state.cameras.lock();
         assert_eq!(entries.main_reopen.failures, 1, "one try, then a pause");
@@ -4484,7 +4528,7 @@ mod tests {
             other_camera_ids: vec![numbered_fixture_device_id(1)],
             suspected: false,
         };
-        let mut room = room::PortRoom::new(&state, &numbered_fixture_device_id(2));
+        let mut room = room::PortRoom::new(&state, &numbered_fixture_device_id(2), false);
         assert!(!room.make(&camera, &refused, true).await);
         room.settle(false).await;
         assert_eq!(test_camera_generation(&entry(&state, 1)).await, after);
@@ -4510,6 +4554,343 @@ mod tests {
         assert_ne!(test_camera_generation(&entry(&state, 2)).await, only_ready);
         assert_eq!(test_camera_generation(&entry(&state, 1)).await, shown);
         assert!(state.cameras.lock().holds_no_port());
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// W422: the scene shows `numbers` side by side, the first as its main one.
+    async fn put_in_scene(state: &AppState, revision: u64, numbers: &[usize]) {
+        let mut sources = show(numbers[0]).sources;
+        sources.cameras = numbers[1..].iter().map(|number| key(*number).id).collect();
+        let mut layout = default_layout_settings();
+        layout.layout_preset = if numbers.len() > 1 {
+            crate::protocol::LayoutPreset::DualSplit
+        } else {
+            crate::protocol::LayoutPreset::CameraOnly
+        };
+        let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
+            transition_ms: None,
+            sources,
+            layout: layout.clone(),
+            video: Some(video()),
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        crate::compositor::update_compositor_scene(
+            state,
+            crate::protocol::CompositorSceneUpdateParams {
+                revision,
+                scene: Some(scene),
+                layout,
+                active_screen: None,
+                transition_ms: None,
+            },
+        )
+        .await;
+        let shown = crate::compositor::cameras_in_use(state).await.on_air;
+        let asked: Vec<_> = numbers.iter().map(|number| key(*number).id).collect();
+        assert!(shown.starts_with(&asked), "the scene shows them: {shown:?}");
+    }
+
+    /// The 9:16 scene shows camera `number`.
+    async fn put_in_vertical_scene(state: &AppState, number: usize) {
+        let mut layout = default_layout_settings();
+        layout.layout_preset = crate::protocol::LayoutPreset::VerticalCameraOnly;
+        let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
+            transition_ms: None,
+            sources: show(number).sources,
+            layout: layout.clone(),
+            video: Some(video()),
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        crate::compositor::update_compositor_simulcast_scene(
+            state,
+            crate::protocol::CompositorSceneUpdateParams {
+                revision: 1,
+                scene: Some(scene),
+                layout,
+                active_screen: None,
+                transition_ms: None,
+            },
+        )
+        .await;
+    }
+
+    /// Camera 1 on air, camera 2 ready, and no room left for camera 3.
+    async fn third_camera_without_room(room: &str) -> AppState {
+        let state = test_state();
+        on_one_port(&state, &[1, 2], "test-room-for-2");
+        on_one_port(&state, &[3], room);
+        put_in_scene(&state, 1, &[1]).await;
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        set_ready_cameras(&state, ready(&[1, 2, 3])).await.unwrap();
+        wait_for(&state, "camera 3 without room", |s| no_room(s, 3)).await;
+        assert_eq!(running(&cameras_status(&state).await), 2);
+        state
+    }
+
+    fn no_room(status: &CamerasStatus, number: usize) -> bool {
+        let camera = of(status, number);
+        camera.state == PoolCameraState::Failed
+            && matches!(camera.reason, Some(PoolCameraReason::UsbFull { .. }))
+    }
+
+    fn is_running(status: &CamerasStatus, number: usize) -> bool {
+        of(status, number).state == PoolCameraState::Running
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_ready_camera_gives_way_to_the_scenes_second_camera() {
+        let state = third_camera_without_room("test-room-for-2").await;
+        let main = test_camera_generation(&entry(&state, 1)).await;
+        let ready = test_camera_generation(&entry(&state, 2)).await;
+        // While it is only ready itself, camera 3 takes nobody's place.
+        tokio::time::sleep(KEEPER_TICK * 3).await;
+        assert_eq!(test_camera_generation(&entry(&state, 2)).await, ready);
+
+        put_in_scene(&state, 2, &[1, 3]).await;
+        wait_for(&state, "camera 3 on air, camera 2 closed", |s| {
+            is_running(s, 3) && has_no_room(s, 2, 3)
+        })
+        .await;
+        let second = test_camera_generation(&entry(&state, 3)).await;
+
+        // Off air again both are only ready: nobody asks for the other's place.
+        put_in_scene(&state, 3, &[1]).await;
+        tokio::time::sleep(KEEPER_TICK * 3).await;
+        let status = cameras_status(&state).await;
+        assert!(is_running(&status, 3) && no_room(&status, 2), "{status:?}");
+        assert_eq!(test_camera_generation(&entry(&state, 3)).await, second);
+
+        // The scene with camera 2 gets its camera the same way.
+        put_in_scene(&state, 4, &[1, 2]).await;
+        wait_for(&state, "camera 2 on air, camera 3 closed", |s| {
+            is_running(s, 2) && has_no_room(s, 3, 2)
+        })
+        .await;
+        assert_eq!(test_camera_generation(&entry(&state, 1)).await, main);
+        assert!(state.cameras.lock().holds_no_port());
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_ready_camera_gives_way_to_a_second_camera_in_vain_only_once() {
+        let state = third_camera_without_room("test-refuse-usb-full").await;
+        let main = test_camera_generation(&entry(&state, 1)).await;
+        let before = test_camera_generation(&entry(&state, 2)).await;
+        let refused = crate::preview_camera::test_start_generation(&entry(&state, 3)).await;
+
+        put_in_scene(&state, 2, &[1, 3]).await;
+        let mut after = before;
+        for _ in 0..400 {
+            after = test_camera_generation(&entry(&state, 2)).await;
+            if after != before && after.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            after != before && after.is_some(),
+            "it gave way and is back"
+        );
+
+        // The scene still shows camera 3, and the keeper leaves camera 2 alone.
+        tokio::time::sleep(KEEPER_TICK * 4).await;
+        assert!(no_room(&cameras_status(&state).await, 3));
+        // A second start of camera 3 would get in the way of camera 2 coming
+        // back, which then stayed closed.
+        assert_eq!(
+            crate::preview_camera::test_start_generation(&entry(&state, 3)).await,
+            refused + 1,
+            "one start for the scene"
+        );
+        assert_eq!(test_camera_generation(&entry(&state, 2)).await, after);
+        assert_eq!(test_camera_generation(&entry(&state, 1)).await, main);
+        assert!(state.cameras.lock().holds_no_port());
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_second_camera_never_takes_the_place_of_one_on_air() {
+        // The 9:16 scene shows camera 2, the program asks for camera 3.
+        let state = third_camera_without_room("test-room-for-2").await;
+        put_in_vertical_scene(&state, 2).await;
+        let main = test_camera_generation(&entry(&state, 1)).await;
+        let vertical = test_camera_generation(&entry(&state, 2)).await;
+        put_in_scene(&state, 2, &[1, 3]).await;
+        let shown = crate::compositor::cameras_in_use(&state).await.on_air;
+        assert_eq!(shown, [key(1).id, key(3).id, key(2).id]);
+
+        tokio::time::sleep(KEEPER_TICK * 4).await;
+        assert!(no_room(&cameras_status(&state).await, 3));
+        assert_eq!(test_camera_generation(&entry(&state, 1)).await, main);
+        assert_eq!(test_camera_generation(&entry(&state, 2)).await, vertical);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// Camera 1 is the main one, camera 2 is ready, and the scene shows 1 and 3.
+    /// Camera 3 is not in the list, so only the test asks for its room.
+    async fn a_scene_with_a_camera_off_the_list() -> AppState {
+        let state = test_state();
+        on_one_port(&state, &[1, 2, 3], "test-room-for-2");
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[2])).await.unwrap();
+        wait_for(&state, "camera 2 ready", |s| is_running(s, 2)).await;
+        put_in_scene(&state, 1, &[1, 3]).await;
+        state
+    }
+
+    fn refused(suspected: bool) -> PoolCameraReason {
+        PoolCameraReason::UsbFull {
+            other_camera_ids: vec![key(1).id, key(2).id],
+            suspected,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_second_camera_waits_until_the_main_one_has_its_place() {
+        let state = a_scene_with_a_camera_off_the_list().await;
+        let ready = test_camera_generation(&entry(&state, 2)).await;
+        let stop = begin_preview_camera_stop(&state).await;
+        crate::preview_camera::finish_preview_camera_stop(stop).await;
+        let main = state.cameras.main();
+        main.lock().await.bandwidth_reason = Some(refused(false));
+        let used = crate::compositor::cameras_in_use(&state).await;
+        let camera = new_entry();
+        let third = key(3).id;
+
+        // The main camera was refused on the full port: its place comes first.
+        let pool = &state.cameras;
+        assert!(!pool.room_may_help(&state, &third, &camera, &used).await);
+        let mut room = room::PortRoom::new(&state, &third, true);
+        assert!(!room.make(&camera, &refused(false), false).await);
+        room.settle(false).await;
+        assert_eq!(test_camera_generation(&entry(&state, 2)).await, ready);
+
+        // It failed for another reason: the second one need not wait for it.
+        main.lock().await.bandwidth_reason = None;
+        assert!(pool.room_may_help(&state, &third, &camera, &used).await);
+
+        // A start the keeper began is the main camera's by now: it never waits
+        // for itself.
+        main.lock().await.bandwidth_reason = Some(refused(false));
+        let mut room = room::PortRoom::new(&state, &key(1).id, true);
+        assert!(room.make(&main, &refused(false), false).await);
+        assert!(!is_running(&cameras_status(&state).await, 2));
+        room.settle(false).await;
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_camera_the_vertical_scene_takes_over_never_gives_way_in_between() {
+        let state = a_scene_with_a_camera_off_the_list().await;
+        put_in_scene(&state, 2, &[1, 2]).await;
+        for _ in 0..200 {
+            if state.cameras.lock().beside[&key(2)].on_air {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let keeper = state.cameras.test_hold_keeper().await;
+        {
+            // No keeper pass helps from here on: the look of the start itself
+            // has to see that camera 2 left just now.
+            let mut entries = state.cameras.lock();
+            let second = entries.beside.get_mut(&key(2)).unwrap();
+            assert!(second.on_air);
+            second.left_scene_at = Instant::now() - LEFT_SCENE_GRACE * 5;
+        }
+        let before = test_camera_generation(&entry(&state, 2)).await;
+
+        // The program goes from 1 and 2 to 1 and 3. The 9:16 scene, which comes
+        // right after it, shows camera 2.
+        put_in_scene(&state, 3, &[1, 3]).await;
+        let camera = new_entry();
+        let mut room = room::PortRoom::new(&state, &key(3).id, true);
+        let reason = refused(false);
+        let (made_room, ()) = tokio::join!(room.make(&camera, &reason, false), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            put_in_vertical_scene(&state, 2).await;
+        });
+        assert!(!made_room);
+        room.settle(false).await;
+        drop(keeper);
+        assert_eq!(test_camera_generation(&entry(&state, 2)).await, before);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[test]
+    fn a_camera_that_just_left_the_scene_is_given_time_to_come_back() {
+        // The 9:16 scene, which comes after the program's, may show it again.
+        let pool = CameraPool::default();
+        let long_ago = Instant::now() - LEFT_SCENE_GRACE * 5;
+        let mut beside = BesideCamera::new(new_entry(), Reopen::default());
+        beside.left_scene_at = long_ago;
+        pool.lock().beside.insert(key(2), beside);
+        let left_scene_at = || pool.lock().beside[&key(2)].left_scene_at;
+
+        pool.note_on_air(&[key(1).id]);
+        assert_eq!(left_scene_at(), long_ago, "it was not on air");
+        pool.note_on_air(&[key(1).id, key(2).id]);
+        pool.lock().beside.get_mut(&key(2)).unwrap().left_scene_at = long_ago;
+        pool.note_on_air(&[key(1).id]);
+        let left = left_scene_at();
+        assert!(left > long_ago, "it left just now");
+        pool.note_on_air(&[key(1).id]);
+        assert_eq!(left_scene_at(), left, "and only once");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_camera_that_gave_way_opens_before_another_ready_one() {
+        // Camera 1 on air, 2 ready, and 4 ready too but without room.
+        let state = a_scene_with_a_camera_off_the_list().await;
+        on_one_port(&state, &[4], "test-room-for-2");
+        set_ready_cameras(&state, ready(&[2, 4])).await.unwrap();
+        wait_for(&state, "camera 4 without room", |s| no_room(s, 4)).await;
+        let starts = crate::preview_camera::test_start_generation;
+        let before = test_camera_generation(&entry(&state, 2)).await;
+        let fourth = starts(&entry(&state, 4)).await;
+
+        // Camera 2 gives way to camera 3, which does not start, and is kept on
+        // its way back.
+        let camera = new_entry();
+        let mut room = room::PortRoom::new(&state, &key(3).id, true);
+        assert!(room.make(&camera, &refused(false), false).await);
+        let held = state.cameras.test_hold_installs().await;
+        room.settle(false).await;
+        opened_but_held(&state).await;
+        tokio::time::sleep(KEEPER_TICK * 2).await;
+        assert_eq!(starts(&entry(&state, 4)).await, fourth, "it waits");
+        drop(held);
+
+        // Then camera 4 has its turn, and finds the port full again.
+        wait_for(&state, "camera 2 is back", |s| is_running(s, 2)).await;
+        for _ in 0..200 {
+            if starts(&entry(&state, 4)).await != fourth {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(starts(&entry(&state, 4)).await, fourth + 1, "one try");
+        wait_for(&state, "camera 4 without room", |s| no_room(s, 4)).await;
+        let after = test_camera_generation(&entry(&state, 2)).await;
+        assert!(after.is_some() && after != before);
+        assert!(is_running(&cameras_status(&state).await, 1));
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_guessed_full_port_closes_no_camera_for_a_second_one() {
+        let state = a_scene_with_a_camera_off_the_list().await;
+        let camera = new_entry();
+        let mut room = room::PortRoom::new(&state, &key(3).id, true);
+        assert!(!room.make(&camera, &refused(true), false).await);
+        assert!(is_running(&cameras_status(&state).await, 2));
+        assert!(room.make(&camera, &refused(false), false).await);
+        assert!(!is_running(&cameras_status(&state).await, 2));
+        room.settle(false).await;
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 }

@@ -346,6 +346,8 @@ pub struct RowView {
     /// A separate file that ended before its take did, in a line of its own
     /// under the row (W135).
     pub ended_early: Option<String>,
+    /// How much sound the take lost, in the same place (W424).
+    pub sound_missing: Option<String>,
     pub quality: Option<Chip>,
     pub scene: Option<SceneBadge>,
     pub duration: String,
@@ -1033,6 +1035,7 @@ fn row_view(
         },
         meta,
         ended_early: separate_file_ended_early(session),
+        sound_missing: sound_missing_line(session),
         quality: quality_chip(session.quality_status.as_ref()),
         scene,
         duration,

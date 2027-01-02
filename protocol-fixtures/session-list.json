@@ -52,7 +52,8 @@
     "voiceOnly": true,
     "endedEarly": {
       "mainRecordingComplete": true
-    }
+    },
+    "soundMissingMs": 3200
   },
   "voiceTakePage": {
     "items": [
