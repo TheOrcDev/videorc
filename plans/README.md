@@ -1,16 +1,15 @@
 # Implementation Plans
 
 - 2026-12-28: [Plan 285](285-bring-your-own-key.md), the owner's ask (W282):
-  bring your own key. DECIDED 2026-12-28, no code. People paste a key from an AI
+  bring your own key. BUILDING, switched off. People paste a key from an AI
   company they already pay, and live captions and Sidekick run on it, free and
   straight from their computer. Main companies: Vercel AI Gateway (one key does
   both) and Neon AI Gateway (Sidekick only: it has no speech, so captions need a
-  second key, Deepgram first). Captions and Sidekick are released together,
-  behind one hidden switch until then. S1 to S4 are safe to start now, S5 to S8
-  after a real try with the owner's keys (S0); Sidekick
-  gets newly written, plain instructions for this (today's stay private), and
-  they need the owner's yes before any push. Point by voice on an own key follows with its own test.
-  No models on the person's own computer.
+  second key, Deepgram first). On `main` behind the hidden switch
+  `VIDEORC_BYOK=1`: the key store, the Settings page, and Sidekick reading chat on
+  a Neon key. Captions and Vercel wait for a try with real keys (S0). Captions and
+  Sidekick are released together. Point by voice on an own key follows with its
+  own test. No models on the person's own computer.
 - 2026-12-22: [Plan 283](283-blind-spots.md), the owner's pick (W71, round 3
   ideas Q443): **Blind spots**. While recording or streaming a screen (or a
   single window on macOS), Videorc draws a quiet, click-through outline on
