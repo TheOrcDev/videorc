@@ -33089,14 +33089,13 @@ mod cloud_seam_tests {
 }
 
 fn redact_stream_url(url: &str) -> String {
-    let without_fragment = url.split_once('#').map_or(url, |(prefix, _)| prefix);
-    let without_query = without_fragment
-        .split_once('?')
-        .map_or(without_fragment, |(prefix, _)| prefix);
-    match without_query.rsplit_once('/') {
-        Some((prefix, _)) => format!("{prefix}/••••"),
-        None => "••••".to_string(),
-    }
+    let address = url.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return "••••".to_string();
+    };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    format!("{scheme}://{host}{}", crate::state::short_stream_path(path))
 }
 
 /// Backslash-escapes `special`, the backslash and the quote for one

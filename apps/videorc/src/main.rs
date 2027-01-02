@@ -255,6 +255,13 @@ fn main() -> Result<()> {
         eprintln!("[videorc-app] second launches can't hand over ({error})");
     }
 
+    // Once, before this start writes its first line, and only as the one
+    // running instance.
+    if instance.is_some()
+        && let Err(error) = videorc_app_core::log_tidy::tidy_once(&paths)
+    {
+        eprintln!("[videorc-app] the older log files were not tidied: {error:#}");
+    }
     // The app log: every backend stderr line and supervisor line, rotated.
     let logger = Logger::new(
         Some(RotatingLogFile::new(
