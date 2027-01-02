@@ -13,7 +13,8 @@
 //!
 //! A camera that gave way stays closed while the port is full, like any ready
 //! camera without room on it (`super::usb_full_paused`), and the keeper opens it
-//! again when the port has room. If the start came to nothing, that is at once.
+//! again when the port has room. If the start came to nothing, that is at once,
+//! and before any other ready camera on that port ([`Return`]).
 use std::time::{Duration, Instant};
 
 use videorc_protocol::cameras::PoolCameraReason;
@@ -30,6 +31,19 @@ use crate::state::AppState;
 
 /// A camera that takes longer to close doesn't hold up the one going on air.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The way back of a camera that gave way for nothing. Two ready cameras that
+/// open together on a port with one place left can both be refused, and then
+/// both stay closed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Return {
+    #[default]
+    None,
+    /// The keeper opens it on its next pass.
+    Waits,
+    /// It was started, and runs or is refused before anyone else has a turn.
+    Opens,
+}
 
 /// What one start of a camera closed to get on its port.
 pub(crate) struct PortRoom {
@@ -172,9 +186,10 @@ impl PortRoom {
     }
 
     /// The start is over. Once the camera runs, the port is known to be full
-    /// for the ones that gave way. If it does not, they alone may open again: a
-    /// new revision of the port would also start the refused camera once more,
-    /// and that start could take the place of the one coming back.
+    /// for the ones that gave way. If it does not, they open again, ahead of
+    /// the other ready cameras. The refused camera is not started again, as a
+    /// new revision of the port would do: that start could take the place of
+    /// the one coming back.
     pub(crate) async fn settle(mut self, live: bool) {
         self.live = live;
         for slot in &self.gave_way {
@@ -182,7 +197,12 @@ impl PortRoom {
                 confirm_usb_full(&self.state, slot, &self.camera_id).await;
             } else {
                 lift_usb_full_pause(slot).await;
-                if let Some(reopen) = self.state.cameras.lock().reopen_of(slot) {
+            }
+            if let Some(reopen) = self.state.cameras.lock().reopen_of(slot) {
+                if live {
+                    reopen.returns = Return::None;
+                } else {
+                    reopen.returns = Return::Waits;
                     reopen.retry_at = None;
                 }
             }
@@ -231,6 +251,44 @@ impl CameraPool {
         }
         let port = state.camera_topology_for(camera_id).bucket_key();
         port.is_some_and(|port| self.lock().held_ports.contains(&port))
+    }
+
+    /// Whether a ready camera that is not open has to let another one on its
+    /// port come back first.
+    pub(super) fn lets_one_return_first(
+        &self,
+        state: &AppState,
+        camera_id: &str,
+        camera: &PreviewCameraSlot,
+    ) -> bool {
+        let pool = self.lock();
+        let mut returning = pool
+            .beside
+            .values()
+            .filter(|beside| beside.reopen.returns != Return::None)
+            .peekable();
+        // Almost always none, and a topology may have to be read. The ones that
+        // gave way together had their places side by side.
+        if returning.peek().is_none()
+            || returning.any(|beside| std::sync::Arc::ptr_eq(&beside.slot, camera))
+        {
+            return false;
+        }
+        let port = state.camera_topology_for(camera_id).bucket_key();
+        port.is_some()
+            && pool.beside.iter().any(|(key, beside)| {
+                beside.reopen.returns != Return::None
+                    && state.camera_topology_for(&key.id).bucket_key() == port
+            })
+    }
+
+    /// Nobody waits for `camera` any longer: it runs again, was refused, or is
+    /// not wanted open now. Only after a look at the camera that is younger than
+    /// its [`Return`]: an older one still shows it paused.
+    pub(super) fn end_return(&self, camera: &PreviewCameraSlot) {
+        if let Some(reopen) = self.lock().reopen_of(camera) {
+            reopen.returns = Return::None;
+        }
     }
 
     pub(super) fn is_among(&self, cameras: &[String], camera_id: &str) -> bool {

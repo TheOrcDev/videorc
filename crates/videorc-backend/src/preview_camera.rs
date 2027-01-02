@@ -11653,7 +11653,7 @@ pub(crate) async fn confirm_usb_full(
 /// again, whatever else changed on the port.
 pub(crate) async fn lift_usb_full_pause(paused: &PreviewCameraSlot) {
     let mut slot = paused.lock().await;
-    if slot.status.state == PreviewCameraState::Failed && !camera_slot_is_busy(&slot) {
+    if !camera_slot_is_busy(&slot) {
         slot.usb_full_revision = None;
     }
 }
