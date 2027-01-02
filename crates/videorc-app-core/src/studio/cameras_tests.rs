@@ -1282,3 +1282,32 @@ fn only_the_way_back_marks_the_scenes_own_layout() {
     assert!(!marked(None, "camera-pip"));
     assert!(!marked(None, "vertical-camera-only"), "the orientation");
 }
+
+/// W428: clicking Turn blur off turns off only the chosen camera and leaves
+/// every other camera's saved blur covered.
+#[tokio::test]
+async fn turning_blur_off_for_one_camera_keeps_other_cameras_blurred() {
+    use crate::studio::camera_background_view::{ChoiceId, background_for_choice};
+
+    let (_backend, studio) = studio();
+    let studio = Arc::new(studio);
+    let blur = json!({ "mode": "blur", "blurPct": 70, "edges": "balanced" });
+    studio
+        .update_studio_settings(|settings| {
+            settings.set(
+                "cameraBackgrounds",
+                json!({ "cam-a": blur.clone(), "cam-b": blur.clone() }),
+            );
+        })
+        .await
+        .ok();
+    studio.lock().sources.devices.devices = vec![listed("cam-a", None), listed("cam-b", None)];
+
+    let off = background_for_choice(&blur, &ChoiceId::Off);
+    studio.apply_background_of(Some("cam-a"), &off).await;
+
+    let snap = studio.snapshot();
+    let backgrounds = snap.settings.studio.get("cameraBackgrounds").unwrap();
+    assert_eq!(backgrounds["cam-a"]["mode"], "off");
+    assert_eq!(backgrounds["cam-b"]["mode"], "blur");
+}

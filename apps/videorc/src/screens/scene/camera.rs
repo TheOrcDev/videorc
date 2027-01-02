@@ -647,6 +647,21 @@ impl ScenePage {
             .title(view.label)
             .heading_level(3)
             .description_text(view.description)
+            .children(view.cover_notice.map(|notice| {
+                Alert::new("scene-background-cover-notice")
+                    .variant(AlertVariant::Warning)
+                    .title(notice.title)
+                    .description(notice.description)
+                    .action(
+                        Button::new("scene-background-turn-off")
+                            .label(notice.action_label)
+                            .size(ButtonSize::Xs)
+                            .variant(ButtonVariant::Outline)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choose_background(&ChoiceId::Off, cx);
+                            })),
+                    )
+            }))
             .child(grid)
             .children(
                 view.reason

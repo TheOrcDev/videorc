@@ -34,6 +34,7 @@ use videorc_app_core::studio::sources_section::{
     SourcesExtras, SourcesSectionView, copy as section_copy,
 };
 use videorc_app_core::{ConnectionState, StudioSnapshot};
+use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
 use videorc_kit::empty::Empty;
@@ -634,6 +635,26 @@ impl QuickSettingsSection {
         }
         if camera.background.is_some() {
             column = column.child(self.background_line(t, cx));
+        }
+        if let Some(notice) = camera.background_cover {
+            column = column.child(
+                div().px(px(12.)).pt(px(6.)).pb(px(4.)).child(
+                    Alert::new("quick-settings-camera-background-cover")
+                        .variant(AlertVariant::Warning)
+                        .title(notice.title)
+                        .description(notice.description)
+                        .action(
+                            Button::new("quick-settings-camera-background-turn-off")
+                                .label(notice.action_label)
+                                .size(ButtonSize::Xs)
+                                .variant(ButtonVariant::Outline)
+                                .on_click(cx.listener(|section, _, _, cx| {
+                                    section.choose_background(ChoiceId::Off);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            );
         }
         if let Some(stage) = &camera.background_stage {
             column = column.child(self.footer_line(

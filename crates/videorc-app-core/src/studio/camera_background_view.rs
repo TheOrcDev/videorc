@@ -419,6 +419,39 @@ pub fn platform_reason(platform: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// W428: why a camera is covered on Windows or Linux when a Mac-only
+/// background effect is saved for it, with the one button that turns it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundCoverNotice {
+    pub title: &'static str,
+    pub description: &'static str,
+    pub action_label: &'static str,
+}
+
+/// W428: when a Mac-only background effect reaches Windows or Linux (copied
+/// settings or a scene file), the engine keeps the camera covered so the room
+/// never shows by surprise. Returns the plain-English explanation and button
+/// label for that camera, or `None` on a Mac or when no Mac-only effect is on.
+pub fn platform_cover_notice(
+    background: &Value,
+    platform: Option<&str>,
+) -> Option<BackgroundCoverNotice> {
+    platform_reason(platform)?;
+    match mode(background) {
+        "blur" => Some(BackgroundCoverNotice {
+            title: "Your camera is covered",
+            description: "Background blur only works on a Mac. Videorc keeps your camera covered here so your room doesn't show. Turn blur off to show the camera as it is.",
+            action_label: "Turn blur off",
+        }),
+        "image" | "video" | "cutout" => Some(BackgroundCoverNotice {
+            title: "Your camera is covered",
+            description: "Background effects only work on a Mac. Videorc keeps your camera covered here so your room doesn't show. Turn the background off to show the camera as it is.",
+            action_label: "Turn background off",
+        }),
+        _ => None,
+    }
+}
+
 /// `cameraBackgroundChoiceId`: the tile the background lights (the nearer
 /// blur mark for a slider value), or none for one no tile shows.
 pub fn choice_id(background: &Value) -> Option<ChoiceId> {
@@ -808,6 +841,9 @@ pub struct BackgroundSectionView {
     /// screens.
     pub tiles: Vec<Choice>,
     pub selected: Option<ChoiceId>,
+    /// W428: shown on Windows or Linux when a Mac-only background effect is
+    /// saved for this camera, keeping it covered until the user turns it off.
+    pub cover_notice: Option<BackgroundCoverNotice>,
     /// Why the effects can't be picked (no camera first).
     pub reason: Option<&'static str>,
     /// Choose image… opens the Images list (a camera is selected).
@@ -841,6 +877,9 @@ pub fn background_section_view(
     let effect_reason = platform_reason(platform).or(effects_lock);
     let mode = mode(background);
     let screen = matches!(mode, "green" | "blue");
+    let cover_notice = camera_selected
+        .then(|| platform_cover_notice(background, platform))
+        .flatten();
     let key = key_of(background);
     let tuning =
         |name: &str, fallback: f64| key.get(name).and_then(Value::as_f64).unwrap_or(fallback);
@@ -849,20 +888,21 @@ pub fn background_section_view(
         description: DESCRIPTION,
         tiles,
         selected: choice_id(background),
+        cover_notice,
         reason: if camera_selected {
             effect_reason
         } else {
             Some(NO_CAMERA)
         },
         choose_image: camera_selected,
-        blur_pct: (mode == "blur").then(|| blur_pct(background)),
+        blur_pct: (mode == "blur" && cover_notice.is_none()).then(|| blur_pct(background)),
         screen: screen.then(|| ScreenTuningView {
             similarity_pct: tuning("similarityPct", 40.0),
             smoothness_pct: tuning("smoothnessPct", 8.0),
             spill_pct: tuning("spillPct", 10.0),
             hide_edges: key_edges_of(key.get("hideEdges")),
         }),
-        hint: camera_selected.then(|| match mode {
+        hint: (camera_selected && cover_notice.is_none()).then(|| match mode {
             "blur" => format!("{} {BLUR_CAVEAT}", hint(platform)),
             _ if screen => SCREEN_HINT.to_string(),
             _ => hint(platform),
