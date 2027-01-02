@@ -1,0 +1,36 @@
+# Never merged: an older profile opened by 0.40.6 and then by 0.40.7 on a hosted Mac.
+name: Check 0.40.7 profile on a hosted Mac
+on:
+  push:
+    branches: [check/0407-mac-profile]
+permissions:
+  contents: write
+jobs:
+  profile:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Files
+        run: |
+          set -euo pipefail; . scripts/check-0407-profile/env; D="$RUNNER_TEMP/in"; mkdir -p "$D/kit"
+          asset() { gh api "repos/$R/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$1\")|.assets[]|select(.name|endswith(\"$2\"))|.id"; }
+          fetch() { gh api -H 'Accept: application/octet-stream' "repos/$R/releases/assets/$1" > "$2"; }
+          fetch "$(asset "$KIT" .tgz)" "$D/kit.tgz"; echo "$KIT_SHA  $D/kit.tgz" | shasum -a 256 -c - >/dev/null; tar -xzf "$D/kit.tgz" -C "$D/kit"
+          gh release download v0.40.6 -R "$R" -p Videorc-0.40.6-mac-arm64.dmg -O "$D/old.dmg"; echo "1699abb63187f3d12637440dd9527f60570afefede44234c665f0f03dd5bfae9  $D/old.dmg" | shasum -a 256 -c - >/dev/null
+          NEW=none; if [ "$MODE" = candidate ]; then fetch "$(asset check-0.40.7-mac-candidate .dmg)" "$D/new.dmg"; echo "$NEW_SHA  $D/new.dmg" | shasum -a 256 -c - >/dev/null; NEW="$D/new.dmg"; fi
+          echo "NEW=$NEW" >> "$GITHUB_ENV"; echo "files ok"
+      - name: Steps
+        run: /bin/zsh "$RUNNER_TEMP/in/kit/run.sh" "$RUNNER_TEMP/in/old.dmg" "$NEW" 2>/dev/null
+      - name: Details, back into the private draft
+        if: always()
+        run: |
+          . scripts/check-0407-profile/env; [ -e "$RUNNER_TEMP/prof/detail.tgz" ] || exit 0
+          cp "$RUNNER_TEMP/prof/detail.tgz" "detail-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz"
+          id=$(gh api "repos/$R/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$KIT\")|.id")
+          curl -sf -o /dev/null -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/gzip' --data-binary "@detail-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz" "https://uploads.github.com/repos/$R/releases/$id/assets?name=detail-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tar.gz" && echo "details kept"
