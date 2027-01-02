@@ -11,9 +11,9 @@ const WINDOW_DEADLINE_MS = 15_000
 
 /**
  * Runs `work` and fails if the picture stopped for more than `limitMs` in any
- * window from its start to `settleMs` after its end, or if no window comes at
- * all. Returns what `work` returned. A new compositor run (Clips re-arming, a
- * session starting) has no window at first and is waited for; a recording on
+ * window from its start to `settleMs` after its end, or if the windows stop
+ * coming. Returns what `work` returned. A new compositor run (Clips re-arming,
+ * a session starting) has no window at first and is waited for; a recording on
  * the D3D11 path has none, so its picture needs another check.
  */
 export async function withoutPictureStops(
@@ -33,8 +33,25 @@ export async function withoutPictureStops(
     const gap = (await readStats())?.compositorTickGapMaxMs
     return Number.isFinite(gap) ? gap : null
   }
-  // A window that ended before the work says nothing about it.
   let last = await longestGap()
+  /** The longest gap of a window that ended since the last look, else null. */
+  const endedWindow = async () => {
+    await sleep(pollMs)
+    const gap = await longestGap()
+    // It is a fraction of a millisecond, never the same twice.
+    if (gap === null || gap === last) return null
+    last = gap
+    return gap
+  }
+  const silent = () =>
+    new Error(`The compositor reported no pictures for ${deadlineMs} ms ${during}`)
+
+  // Start with a new window: a stop from before the work is not its fault.
+  const startedAt = now()
+  while ((await endedWindow()) === null) {
+    if (now() - startedAt > deadlineMs) throw silent()
+  }
+
   let doneAt = null
   let failed = false
   const running = Promise.resolve()
@@ -47,20 +64,24 @@ export async function withoutPictureStops(
       doneAt = now()
     })
   const watching = (async () => {
+    let settled = false
+    let heardAt = now()
     while (!failed) {
-      await sleep(pollMs)
-      const gap = await longestGap()
-      // A window's longest gap is a fraction of a millisecond, never the same twice.
-      const ended = gap !== null && gap !== last
-      if (gap !== null) last = gap
-      if (ended && gap > limitMs) {
-        throw new Error(`The picture stopped for ${Math.round(gap)} ms ${during}`)
+      const gap = await endedWindow()
+      if (gap !== null) {
+        heardAt = now()
+        if (gap > limitMs) {
+          throw new Error(`The picture stopped for ${Math.round(gap)} ms ${during}`)
+        }
       }
       if (doneAt === null) continue
-      if (ended && now() - doneAt >= settleMs) return
-      if (now() - doneAt > deadlineMs) {
-        throw new Error(`The compositor reported no pictures for ${deadlineMs} ms ${during}`)
+      if (gap !== null && now() - doneAt >= settleMs) {
+        // A gap is noted when the next tick starts: one in the tick that closes
+        // a window is in the window after it, so that one is read too.
+        if (settled) return
+        settled = true
       }
+      if (now() - Math.max(doneAt, heardAt) > deadlineMs) throw silent()
     }
   })()
   // Settle both before teardown; what went wrong in the work comes first.
